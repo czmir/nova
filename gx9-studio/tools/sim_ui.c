@@ -1,3 +1,4 @@
+#include <assert.h>
 /* Host PC Simulator for NOVAX9-Port v8.2 Chinese Studio UI + Signed Venus Engine Direct-Out JPEG Watermark
  * Renders ALL 8 Chinese pages (放大 & 标准), 8 themes, Pure White Curve, 4x3 Split Shelf & Uncropped Gallery JPEG!
  */
@@ -17,6 +18,7 @@
 void *fw_fopen(const char *p, const char *m) { return fopen(p, m); }
 int   fw_fclose(void *fp) { return fclose((FILE *)fp); }
 u32   fw_fread(void *b, u32 n, void *fp) { return (u32)fread(b, 1, n, (FILE *)fp); }
+u32   fw_fwrite(const void *b, u32 n, void *fp) { return (u32)fwrite(b, 1, n, (FILE *)fp); }
 int   fw_fsize(void *fp) { long c = ftell((FILE *)fp); fseek((FILE *)fp, 0, SEEK_END); long s = ftell((FILE *)fp); fseek((FILE *)fp, c, SEEK_SET); return (int)s; }
 
 #include "../src/gx9_isp.c"
@@ -397,22 +399,28 @@ int main(int argc, char **argv)
     st.page = UI_PAGE_SHELF;
     if (!gx9_ui_hit_test(&st, 80, 70, &hit) || hit.kind != UI_HIT_SHELF_TAB || hit.param != 0u) { fprintf(stderr, "Touch FAIL: left shelf fav tab 0\n"); return 2; }
     if (!gx9_ui_hit_test(&st, 300, 100, &hit) || hit.kind != UI_HIT_SHELF_TILE || hit.param != 0u) { fprintf(stderr, "Touch FAIL: 4x3 tile 0\n"); return 2; }
-    st.page = UI_PAGE_INTERFACE; st.iface_scroll = 0u;
+    st.page = UI_PAGE_INTERFACE;
     if (!gx9_ui_hit_test(&st, 450, 70, &hit) || hit.kind != UI_HIT_ROW || hit.param != 0u) { fprintf(stderr, "Touch FAIL: Display row 0 Language\n"); return 2; }
-    if (!gx9_ui_hit_test(&st, 450, 54 + 5 * 55 + 20, &hit) || hit.kind != UI_HIT_ROW || hit.param != 5u) { fprintf(stderr, "Touch FAIL: Display row 5 Minimal HUD\n"); return 2; }
-    st.iface_scroll = 2u;
-    if (!gx9_ui_hit_test(&st, 450, 54 + 6 * 55 + 20, &hit) || hit.kind != UI_HIT_ROW || hit.param != 8u) { fprintf(stderr, "Touch FAIL: Display row 8 WM Editor\n"); return 2; }
-    if (!gx9_ui_hit_test(&st, 18 + 48 + 3 * 74, 54 + 222 + 44, &hit) || hit.kind != UI_HIT_THEME_SWATCH || hit.param != 7u) { fprintf(stderr, "Touch FAIL: theme swatch 7\n"); return 2; }
+    if (!gx9_ui_hit_test(&st, 450, 54 + 4 * 64 + 20, &hit) || hit.kind != UI_HIT_ROW || hit.param != 4u) { fprintf(stderr, "Touch FAIL: Display row 4 Minimal HUD\n"); return 2; }
+    st.page = UI_PAGE_PERSONAL;
+    if (!gx9_ui_hit_test(&st, 450, 54 + 2 * 98 + 20, &hit) || hit.kind != UI_HIT_ROW || hit.param != 2u) { fprintf(stderr, "Touch FAIL: Personal row 2 WM Editor\n"); return 2; }
+    if (!gx9_ui_hit_test(&st, 18 + 48 + 3 * 74, 54 + 82 + 56, &hit) || hit.kind != UI_HIT_THEME_SWATCH || hit.param != 7u) { fprintf(stderr, "Touch FAIL: theme swatch 7\n"); return 2; }
     st.page = UI_PAGE_TOOLS;
-    if (!gx9_ui_hit_test(&st, 500, 54 + 4 * 75 + 20, &hit) || hit.kind != UI_HIT_ROW || hit.param != 4u) { fprintf(stderr, "Touch FAIL: 5-row Tools row 4 Disable\n"); return 2; }
+    if (!gx9_ui_hit_test(&st, 500, 54 + 0 * 76 + 20, &hit) || hit.kind != UI_HIT_ROW || hit.param != 0u) { fprintf(stderr, "Touch FAIL: Tools row 0 LUT Manager\n"); return 2; }
+    if (!gx9_ui_hit_test(&st, 500, 54 + 4 * 76 + 20, &hit) || hit.kind != UI_HIT_ROW || hit.param != 4u) { fprintf(stderr, "Touch FAIL: Tools row 4 LCD Cal\n"); return 2; }
+    st.page=UI_PAGE_CAL;
+    if (!gx9_ui_hit_test(&st,825,412,&hit)||hit.param!=5||hit.val_pct!=100)return 22;
+    if (!gx9_ui_hit_test(&st,406,317,&hit)||hit.param!=23)return 23;
+    if(cal_rgb(&st.cal,115,82,68)!=0x735244ffu)return 24;
     st.peek = 1u;
-    if (!gx9_ui_hit_test(&st, (int)PEEK_X + 40,  (int)PEEK_Y + 26, &hit) || hit.kind != UI_HIT_FILM_PREV) { fprintf(stderr, "Touch FAIL: peek prev\n"); return 2; }
-    if (!gx9_ui_hit_test(&st, (int)PEEK_X + 340, (int)PEEK_Y + 26, &hit) || hit.kind != UI_HIT_FILM_NEXT) { fprintf(stderr, "Touch FAIL: peek next\n"); return 2; }
+    st.peek_count = 4u;
+    if (!gx9_ui_hit_test(&st, (int)PEEK_X + 60,  (int)PEEK_Y + 20, &hit) || hit.kind != UI_HIT_PEEK_CAT) { fprintf(stderr, "Touch FAIL: peek cat\n"); return 2; }
+    if (!gx9_ui_hit_test(&st, (int)PEEK_X + 60,  (int)PEEK_Y + 52 + 20, &hit) || hit.kind != UI_HIT_PEEK_ITEM) { fprintf(stderr, "Touch FAIL: peek item\n"); return 2; }
     if (!gx9_ui_hit_test(&st, 400, 200, &hit) || hit.kind != UI_HIT_PEEK) { fprintf(stderr, "Touch FAIL: peek return\n"); return 2; }
     st.peek = 0u;
-    printf("  [PASS] v14.1 Full-screen touch hit-test verified (Display + Tools + Fn1 Peek bar)!\n");
+    printf("  [PASS] v15.1 Full-screen touch hit-test verified (Display + Personal + Tools + Vertical Peek)!\n");
 
-    /* === Render ALL v14.1 Visual Verification Previews === */
+    /* === Render ALL v15.0 RC2 Visual Verification Previews === */
     static u32 live_bg_clean[UI_SCR_W * UI_SCR_H];
     memcpy(live_bg_clean, live_bg, sizeof(live_bg_clean));
 
@@ -437,7 +445,6 @@ int main(int argc, char **argv)
     hst.ev_valid      = 1u;
     hst.ev_thirds     = -2; /* -0.7 EV */
     hst.show_lut_badge = 1;
-    hst.hist_valid    = 1u;
     hst.mode_kind     = HUD_MODE_A;
     hst.qual_mode     = HUD_QUAL_JPG;
     hst.flash_mode    = HUD_FLASH_OFF;
@@ -456,25 +463,6 @@ int main(int argc, char **argv)
     hst.exif.fl100      = 2000u; /* 20mm */
     hst.exif.av_ok = hst.exif.tv_ok = hst.exif.iso_ok = hst.exif.fl_ok = 1u;
 
-    /* Compute REAL 48-bin luminance histogram directly from the uncropped 4:3 scenic Live View (x=48..815)! */
-    u32 raw_h[HUD_HIST_BINS]; memset(raw_h, 0, sizeof(raw_h));
-    for (u32 y = 0; y < UI_SCR_H; y += 2u) {
-        for (u32 x = 48u; x < 816u; x += 2u) {
-            u32 p = live_bg[y * UI_SCR_W + x];
-            u32 r = (p >> 24) & 255u, g = (p >> 16) & 255u, b = (p >> 8) & 255u;
-            u32 lum = (77u * r + 150u * g + 29u * b) >> 8;
-            u32 bi = (lum * HUD_HIST_BINS) >> 8;
-            if (bi >= HUD_HIST_BINS) bi = HUD_HIST_BINS - 1u;
-            raw_h[bi]++;
-        }
-    }
-    u32 hmax = 1u;
-    for (u32 i = 0; i < HUD_HIST_BINS; i++) if (raw_h[i] > hmax) hmax = raw_h[i];
-    for (u32 i = 0; i < HUD_HIST_BINS; i++) {
-        u32 sm = raw_h[i] * 2u + (i > 0u ? raw_h[i - 1u] : raw_h[i]) + (i + 1u < HUD_HIST_BINS ? raw_h[i + 1u] : raw_h[i]);
-        u32 v = (sm * 240u) / (hmax * 4u);
-        hst.hist[i] = (u8)((v > 255u) ? 255u : v);
-    }
     render_hud_preview("out/v14_hud_normal.ppm", live_bg, &hst);
 
     /* S mode: Shutter ONLY underline + AFC + RAW + 5200K + Flash AUTO + Center metering + +1.0 EV + Vignette -5 */
@@ -527,6 +515,10 @@ int main(int argc, char **argv)
     sim_jpeg_photo_orient("out/v11_wm_fuji_land.ppm",  &wm_slim,  -5, "Classic Chrome", WM_ORIENT_LANDSCAPE);
     sim_jpeg_photo_orient("out/v11_wm_fuji_port.ppm",  &wm_slim,  -5, "Classic Chrome", WM_ORIENT_PORTRAIT_CCW);
 
+    wm_hassy.pos=WM_POS_BL;
+    sim_jpeg_photo_orient("out/v15lumix.ppm",&wm_hassy,0,"",WM_ORIENT_LANDSCAPE);
+    sim_jpeg_photo_orient("out/v15portrait.ppm",&wm_hassy,0,"",WM_ORIENT_PORTRAIT_CCW);
+    wm_hassy.pos=WM_POS_BR;
     /* Explicit 2-band (two_band_sym=1) circle & grid aspect-ratio proof (exact real-camera 20MP band split!) */
     {
         u32 cw = 1200u, ch = 900u, half = ch >> 1;
@@ -566,16 +558,45 @@ int main(int argc, char **argv)
     st.prefs.lang = UI_LANG_CN; st.prefs.custom_hud_on = 1u;
     render_full(&st, "out/v11_ui_display_hud.ppm", NULL);
 
-    /* 4. UI Page: Clean 5-Row Tools (NO Spirit Level!) */
+    /* 4. UI Page: Clean 5-Row Tools (LUT Mgr / Assist / Backup / Temp Off / LCD Cal) */
     st.page = UI_PAGE_TOOLS; st.tools_row = 1u;
-    render_full(&st, "out/v11_ui_tools_5row.ppm", NULL);
+    render_full(&st, "out/v15tools.ppm", NULL);
+    gx9_ui_hit_t ch;
+    assert(gx9_ui_hit_test(&st,570,391,&ch) && ch.kind==UI_HIT_ROW && ch.param==4);
+    st.page=UI_PAGE_CAL;st.cal.row=3;st.cal.patch=1;
+    assert(gx9_ui_hit_test(&st,400,300,&ch) && ch.kind==UI_HIT_ROW && ch.param==23);
+    assert(gx9_ui_hit_test(&st,830,390,&ch) && ch.kind==UI_HIT_SLIDER && ch.param==5 && ch.val_pct==100);
+    assert(!gx9_ui_hit_test(&st,815,20,&ch));
+#ifdef GX9_EXPERIMENT
+    st.cal.live=1;
+    assert(gx9_ui_hit_test(&st,830,390,&ch) && ch.param==5);
+    render_full(&st,"out/v15lcd.ppm",NULL);
+    st.cal.live=0;
+#endif
+    st.cal.v[3]=-17;st.cal.v[4]=12;
+    render_full(&st,"out/v15cal.ppm",NULL);
+    st.cal.scroll=9;st.cal.row=12;
+    assert(gx9_ui_hit_test(&st,830,390,&ch) && ch.param==14);
+    render_full(&st,"out/v15rgb.ppm",NULL);
+    st.cal.scroll=0;st.cal.row=3;
+    st.cal.zoom=1;st.cal.v[3]=7;
+    render_full(&st,"out/v15zoom.ppm",NULL);
 
+    st.page = UI_PAGE_RENAME;
+    st.rename.cube_idx = 0u;
+    st.rename.key = 39u;
+    st.rename.orig = "Leica_M9_VIVID";
+    strcpy(st.rename.edit, "LEICA M9");
+    assert(gx9_ui_hit_test(&st, 810, 371, &ch) && ch.kind == UI_HIT_ROW && ch.param == 39u);
+    render_full(&st, "out/v15_2_rename.ppm", NULL);
     /* 5. UI Page: Watermark Editor (Equal 3-Side Narrow Frame Preview!) */
     st.page = UI_PAGE_WATERMARK; st.wm_row = 1u; st.wm_scroll = 0u;
     st.wm.style = WM_STYLE_HASSY_WHITE;
-    render_full(&st, "out/v11_ui_wm_preview.ppm", NULL);
+    st.wm_row=2;st.logo=1;st.lut_enabled=0;
+    render_full(&st, "out/v15wm.ppm", NULL);
+    st.lut_enabled=1;
 
-    /* 6. v14.1 Fn1 Fullscreen Film Preview Bar (720x52 over clean photo backdrop) */
+    /* 6. v15.1 Left Semi-Transparent Vertical LUT Preview List over clean photo backdrop */
     {
         static u32 peek_ovl[UI_SCR_W * UI_SCR_H];
         static u32 peek_bar[PEEK_W * PEEK_H];
@@ -583,7 +604,19 @@ int main(int argc, char **argv)
         gx9_ui_state_t pst = st;
         pst.peek = 1u;
         pst.lut_enabled = 1u;
-        pst.film_name = "Classic Chrome";
+        pst.cat_name_en = "CUSTOM .CUBE";
+        pst.pos_in_cat = 3u;
+        pst.total_in_cat = 8u;
+        pst.peek_count = 7u;
+        pst.peek_sel_vis = 2u;
+        pst.peek_names[0] = "PT400SP V3";
+        pst.peek_names[1] = "5207E V3";
+        pst.peek_names[2] = "5219T V2 Plady";
+        pst.peek_names[3] = "CCV2-Plady";
+        pst.peek_names[4] = "CNV2-Plady";
+        pst.peek_names[5] = "GR3-N-V3 Plady";
+        pst.peek_names[6] = "Gold200";
+        pst.film_name = "5219T V2 Plady";
         pst.rec.strength = 85u;
         pst.prefs.lang = UI_LANG_CN;
         gx9_ui_render_peek_bar(&pst, peek_bar);
@@ -592,15 +625,43 @@ int main(int argc, char **argv)
                 peek_ovl[(PEEK_Y + y) * UI_SCR_W + (PEEK_X + x)] = peek_bar[y * PEEK_W + x];
             }
         }
-        save_ppm_rgba("out/v14_fn1_peek.ppm", peek_ovl, UI_SCR_W, UI_SCR_H, live_bg_clean);
+        save_ppm_rgba("out/v15_1_peek_vertical.ppm", peek_ovl, UI_SCR_W, UI_SCR_H, live_bg_clean);
     }
 
-    /* 7. v14.1 Home Page (Fn1 Preview keycap) & Adjust Page (Vignette direction cue) */
-    st.page = UI_PAGE_HOME; st.home_focus = HOME_FOCUS_STRENGTH; st.prefs.lang = UI_LANG_CN;
-    render_full(&st, "out/v13_ui_home_fn1.ppm", NULL);
-    st.page = UI_PAGE_ADJUST; st.adj_row = 7u; st.adj_scroll = 3u; st.rec.vignette = -4; st.prefs.lang = UI_LANG_EN;
-    render_full(&st, "out/v13_ui_adjust_vig_en.ppm", NULL);
+    /* 7. v15.1 Home (Split Shelf+Personal), Fine-Tune (w/ Grain+Halation+Strength), Personal, LUT Manager */
+    st.page = UI_PAGE_HOME; st.home_focus = HOME_FOCUS_SHELF; st.prefs.lang = UI_LANG_CN;
+    st.cube_count = 8u; st.cube_enabled_count = 6u; st.rec.halation = 4u;
+    render_full(&st, "out/v15_1_home.ppm", NULL);
+    st.page = UI_PAGE_FINETUNE; st.ft_row = 4u;
+    render_full(&st, "out/v15_1_finetune.ppm", NULL);
+    st.page = UI_PAGE_PERSONAL; st.personal_row = 0u;
+    render_full(&st, "out/v15_1_personal.ppm", NULL);
+    st.page = UI_PAGE_LUT_MGR; st.lmgr_count = 4u; st.lmgr_enabled_cnt = 3u; st.lmgr_en_mask = 0x0bu;
+    st.lmgr_target_n = 17u; st.lmgr_hi_cnt = 3u;
+    st.lmgr_names[0] = "5207E V3"; st.lmgr_names[1] = "5219T V2 Plady"; st.lmgr_names[2] = "CCV2-Plady"; st.lmgr_names[3] = "Gold200";
+    st.lmgr_sizes[0] = 33u; st.lmgr_sizes[1] = 33u; st.lmgr_sizes[2] = 17u; st.lmgr_sizes[3] = 33u;
+    assert(gx9_ui_hit_test(&st, 100, 210, &ch) && ch.kind == UI_HIT_ROW && ch.param == 103u);
+    assert(gx9_ui_hit_test(&st, 100, 286, &ch) && ch.kind == UI_HIT_ROW && ch.param == 102u);
+    render_full(&st, "out/v15_2_lut_mgr.ppm", NULL);
 
-    printf("Rendered all v14.1 simulator previews successfully!\n");
+    /* Shelf My LUTs with Fn1 Rename button */
+    st.page = UI_PAGE_SHELF; st.active_cat = 0xfeu; st.shelf_focus_cat = 0u;
+    st.cat_name_en = "CUSTOM .CUBE"; st.film_name = "5207E V3";
+    st.shelf_tile_count = 4u; st.shelf_sel_in_page = 0u;
+    st.shelf_tiles[0].name = "5207E V3"; st.shelf_tiles[0].can_id = 12u;
+    st.shelf_tiles[1].name = "5219T V2 Plady"; st.shelf_tiles[1].can_id = 12u;
+    st.shelf_tiles[2].name = "CCV2-Plady"; st.shelf_tiles[2].can_id = 12u;
+    st.shelf_tiles[3].name = "Gold200"; st.shelf_tiles[3].can_id = 12u;
+    assert(gx9_ui_hit_test(&st, 100, 390, &ch) && ch.kind == UI_HIT_ROW && ch.param == 99u);
+    render_full(&st, "out/v15_2_shelf_mylut.ppm", NULL);
+
+    /* Pure-black zero-flicker LUT conversion progress screen */
+    {
+        static u32 cvt_fb[UI_SCR_W * UI_SCR_H];
+        gx9_ui_draw_cvt_fb(cvt_fb, UI_SCR_W, UI_SCR_H, UI_SCR_W, UI_THEME_GOLD, 0, 17u, 5u, 8u, 625u);
+        save_ppm_rgba("out/v15_3_cvt_progress.ppm", cvt_fb, UI_SCR_W, UI_SCR_H, NULL);
+    }
+
+    printf("Rendered all v15.3 simulator previews successfully!\n");
     return 0;
 }

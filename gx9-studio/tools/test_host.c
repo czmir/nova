@@ -16,6 +16,7 @@
 void *fw_fopen(const char *path, const char *mode) { return fopen(path, mode); }
 int   fw_fclose(void *fp) { return fclose((FILE *)fp); }
 u32   fw_fread(void *buf, u32 len, void *fp) { return (u32)fread(buf, 1, len, (FILE *)fp); }
+u32   fw_fwrite(const void *buf, u32 len, void *fp) { return (u32)fwrite(buf, 1, len, (FILE *)fp); }
 int   fw_fsize(void *fp) { long cur = ftell((FILE *)fp); fseek((FILE *)fp, 0, SEEK_END); long sz = ftell((FILE *)fp); fseek((FILE *)fp, cur, SEEK_SET); return (int)sz; }
 
 #include "../src/gx9_isp.c"
@@ -115,13 +116,50 @@ static void test_cube_file(void)
                "0.0 0.0 1.0\n1.0 0.0 1.0\n0.0 1.0 1.0\n1.0 1.0 1.0\n");
     fclose(f);
     char peek_t[32] = {0};
-    assert(gx9_cube_peek_title(p, peek_t, sizeof(peek_t)) == 1);
-    assert(strcmp(peek_t, "CineTeal 2383") == 0);
+    int peek_sz = 0;
+    assert(gx9_cube_peek_info(p, peek_t, sizeof(peek_t), &peek_sz) == 1);
+    assert(strcmp(peek_t, "CineTeal 2383") == 0 && peek_sz == 2);
 
     u32 nodes[729]; char title[32] = {0};
     assert(gx9_cube_load_hw(p, nodes, 0, title) == GX9_CUBE_OK);
     assert(strcmp(title, "CineTeal 2383") == 0 && nodes[0] == 0u);
-    printf("  [PASS] gx9_cube: fast TITLE peek + zero-FPU streaming .cube parser verified\n");
+
+    /* Test in-camera streaming 33-pt -> 17-pt & 9-pt .cube resampler */
+    const char *p17 = "/tmp/test_resamp_17.cube";
+    const char *p9  = "/tmp/test_resamp_9.cube";
+    for (int k = 0; k < 2; k++) {
+        FILE *cf = fopen(k == 0 ? p17 : p9, "w"); assert(cf != NULL);
+        fprintf(cf, "TITLE \"WarmFilm33\"\nLUT_3D_SIZE 33\n");
+        for (int b = 0; b < 33; b++)
+            for (int g = 0; g < 33; g++)
+                for (int r = 0; r < 33; r++) {
+                    double rf = r / 32.0, gf = g / 32.0, bf = b / 32.0;
+                    double ro = rf * 0.96 + 0.03 * rf * rf;
+                    double go = gf * 0.98;
+                    double bo = bf * 0.92;
+                    fprintf(cf, "%.6f %.6f %.6f\n", ro, go, bo);
+                }
+        fclose(cf);
+    }
+    u8 hw33[GX9_CUBE_TABLE_BYTES], hw17[GX9_CUBE_TABLE_BYTES], hw9[GX9_CUBE_TABLE_BYTES];
+    assert(gx9_cube_convert(p17, hw33, 0, NULL) == GX9_CUBE_OK);
+    int orig_n = 0;
+    assert(gx9_cube_resample_file(p17, 17, &orig_n) == GX9_CUBE_OK && orig_n == 33);
+    assert(gx9_cube_resample_file(p17, 17, &orig_n) == GX9_CUBE_SKIP && orig_n == 17);
+    assert(gx9_cube_peek_info(p17, peek_t, sizeof(peek_t), &peek_sz) == 1 && strcmp(peek_t, "WarmFilm33") == 0 && peek_sz == 17);
+    assert(gx9_cube_convert(p17, hw17, 0, NULL) == GX9_CUBE_OK);
+    assert(gx9_cube_resample_file(p9, 9, &orig_n) == GX9_CUBE_OK && orig_n == 33);
+    assert(gx9_cube_peek_info(p9, peek_t, sizeof(peek_t), &peek_sz) == 1 && strcmp(peek_t, "WarmFilm33") == 0 && peek_sz == 9);
+    assert(gx9_cube_convert(p9, hw9, 0, NULL) == GX9_CUBE_OK);
+    int max_d17 = 0, max_d9 = 0;
+    for (int i = 0; i < (int)GX9_CUBE_TABLE_BYTES; i++) {
+        int d1 = abs((int)hw33[i] - (int)hw17[i]); if (d1 > max_d17) max_d17 = d1;
+        int d2 = abs((int)hw33[i] - (int)hw9[i]);  if (d2 > max_d9)  max_d9  = d2;
+    }
+    assert(max_d17 <= 1 && max_d9 <= 1);
+    remove(p17); remove(p9); remove(p);
+    printf("  [PASS] gx9_cube: fast TITLE+SIZE peek + streaming .cube parser + 33->17/9 resampler (max_d17=%d max_d9=%d)\n",
+           max_d17, max_d9);
 }
 
 static int rgb_l1(u32 a, u32 b)
@@ -257,7 +295,7 @@ static void test_grain_and_post(void)
     gx9_wm_cfg_t wm_auto = { 1, WM_STYLE_FUJI_WHITE, WM_POS_BR, WM_CONTENT_GX9_FILM, WM_SIZE_MEDIUM,
                              WM_EXIF_AUTO, WM_EXIF_AUTO, WM_EXIF_AUTO };
     assert(gx9_wm_format_exif(&wm_auto, &live_ex, eb, sizeof(eb)) == 1);
-    assert(strcmp(eb, "f/2.2  1/40s  ISO 640  20mm") == 0);
+    assert(strcmp(eb, "f/2.2  1/40s  ISO 640") == 0);
 
     /* v10.0: Test TRUE 0.00%-crop Landscape (full_y Band 0 + Band 1 untouched) & Adaptive Portrait CW/CCW + Optical Vignette! */
     u32 w = 640, h = 480, bh = 240; /* Exact 2-band split matching GX9 5184x3888 (1944+1944)! */
@@ -415,14 +453,13 @@ static void test_custom_hud(void)
     gx9_hud_state_t hst;
     memset(&hst, 0, sizeof(hst));
     hst.lut_enabled = 1u; hst.bat_pct = 86u; hst.ev_valid = 1u; hst.ev_thirds = -2;
-    hst.show_lut_badge = 1; hst.hist_valid = 1u; hst.mode_kind = HUD_MODE_A;
+    hst.show_lut_badge = 1;  hst.mode_kind = HUD_MODE_A;
     hst.qual_mode = HUD_QUAL_JPG; hst.flash_mode = HUD_FLASH_AUTO; hst.meter_mode = HUD_METER_MULTI;
     hst.is_stabilized = 1u; hst.preserve_fn = 1u; hst.shots_left = 1842u;
     strcpy(hst.mode_str, "A"); strcpy(hst.af_str, "AFS"); strcpy(hst.wb_str, "AWB");
     strcpy(hst.film_name, "Classic Chrome"); strcpy(hst.clock_str, "20:16");
     hst.exif.av_apex256 = 512; hst.exif.tv_apex256 = 1792; hst.exif.iso = 500u; hst.exif.fl100 = 2000u;
     hst.exif.av_ok = hst.exif.tv_ok = hst.exif.iso_ok = hst.exif.fl_ok = 1u;
-    for (u32 i = 0; i < HUD_HIST_BINS; i++) hst.hist[i] = (u8)((i < 24u) ? (i * 10u) : ((47u - i) * 10u));
 
     gx9_hud_render_full(&hst, fb);
     /* Verify left bar opaque, center 4:3 transparent, AND right native Fn strip (y=300, x=840) preserved transparent! */
@@ -474,23 +511,22 @@ static void test_custom_hud(void)
             assert((fb[y * 864u + x] & 0xffu) == 0u);
         }
     }
-    /* Verify shifted histogram still renders cleanly in x=474..578, y=442..466! */
+    /* Verify no synthetic histogram remains in x=474..578, y=442..466! */
     int hist_px = 0;
     for (u32 y = 442u; y <= 466u; y++) {
         for (u32 x = 474u; x < 578u; x++) {
             if ((fb[y * 864u + x] & 0xffu) > 100u) hist_px++;
         }
     }
-    assert(hist_px >= 100);
+    assert(hist_px == 0);
 
     hst.fn_drawer_open = 0u;
     gx9_hud_render_full(&hst, fb);
     for (int y=60;y<430;y++) for (int x=48;x<816;x++)
         assert((fb[y*864+x]&255u)==0);
-    assert(gx9_hud_get_hist_diag() != NULL);
 
     free(fb);
-    printf("  [PASS] gx9_hud v14.1: circle mode + A/S/M underlines + preserved native Fn strip + Fn-open auto-yield + Apple battery ring (green=%dpx, red=%dpx, hist=%dpx)\n",
+    printf("  [PASS] gx9_hud v15.0 RC2: circle mode + A/S/M underlines + preserved native Fn strip + Fn-open auto-yield + Apple battery ring (green=%dpx, red=%dpx, hist=%dpx)\n",
            green_px, red_px, hist_px);
 }
 
@@ -543,44 +579,67 @@ static void test_fn1_peek_bar(void)
     gx9_recipe_reset(&st.rec);
     st.peek = 1u;
     st.lut_enabled = 1u;
-    st.film_name = "CLASSIC CHROME";
+    st.cat_name_en = "CUSTOM .CUBE";
+    st.film_name = "Gold200";
+    st.pos_in_cat = 2u;
+    st.total_in_cat = 7u;
+    st.peek_count = 4u;
+    st.peek_sel_vis = 1u;
+    st.peek_names[0] = "5207E V3";
+    st.peek_names[1] = "Gold200";
+    st.peek_names[2] = "CCV2-Plady";
+    st.peek_names[3] = "CNV2-Plady";
     st.rec.strength = 75u;
     st.prefs.theme = UI_THEME_GOLD;
-    st.prefs.lang = UI_LANG_EN;
+    st.prefs.lang = UI_LANG_CN;
 
     gx9_ui_render_peek_bar(&st, peek_buf);
 
-    /* Verify non-empty foreground pixels in BOTH film name zone (x=56..350) & percentage badge zone (x=460..548) */
-    int name_fg = 0, pct_fg = 0;
-    u32 bar_bg  = RGBA(12, 14, 20, 232);
-    u32 pill_bg = RGBA(24, 28, 38, 235);
-    for (u32 y = 8u; y < 44u; y++) {
-        for (u32 x = 56u; x < 350u; x++) {
-            if (peek_buf[y * PEEK_W + x] != bar_bg) name_fg++;
+    /* Verify genuine semi-transparent glass background & crisp opaque foreground pixels in vertical LUT list */
+    int list_fg = 0, glass_px = 0;
+    for (u32 y = 52u; y < 244u; y++) {
+        for (u32 x = 16u; x < 220u; x++) {
+            u32 a = peek_buf[y * PEEK_W + x] & 0xffu;
+            if (a >= 120u && a <= 160u) glass_px++;
+            if (a >= 215u) list_fg++;
         }
     }
-    for (u32 y = 8u; y < 37u; y++) {
-        for (u32 x = 460u; x < 548u; x++) {
-            if (peek_buf[y * PEEK_W + x] != pill_bg) pct_fg++;
-        }
-    }
-    assert(name_fg >= 40);
-    assert(pct_fg >= 30);
-    u32 pct[106*34];
-    for (int y=0;y<34;y++) memcpy(pct+y*106,peek_buf+(y+9)*PEEK_W+446,106*4);
-    st.prefs.lang=UI_LANG_CN;
-    gx9_ui_render_peek_bar(&st,peek_buf);
-    for (int y=0;y<34;y++) assert(!memcmp(pct+y*106,peek_buf+(y+9)*PEEK_W+446,106*4));
-    assert(peek_buf[38*PEEK_W+500]!=peek_buf[38*PEEK_W+536]);
+    assert(glass_px >= 10000 && list_fg >= 500);
 
     gx9_ui_hit_t hit;
-    assert(gx9_ui_hit_test(&st, (int)PEEK_X + 40,  (int)PEEK_Y + 26, &hit) && hit.kind == UI_HIT_FILM_PREV);
-    assert(gx9_ui_hit_test(&st, (int)PEEK_X + 340, (int)PEEK_Y + 26, &hit) && hit.kind == UI_HIT_FILM_NEXT);
-    assert(gx9_ui_hit_test(&st, (int)PEEK_X + 450, (int)PEEK_Y + 26, &hit) && hit.kind == UI_HIT_PEEK);
+    assert(gx9_ui_hit_test(&st, (int)PEEK_X + 60,  (int)PEEK_Y + 20, &hit) && hit.kind == UI_HIT_PEEK_CAT);
+    assert(gx9_ui_hit_test(&st, (int)PEEK_X + 60,  (int)PEEK_Y + 52 + 48 + 20, &hit) && hit.kind == UI_HIT_PEEK_ITEM && hit.param == 1u);
+    assert(gx9_ui_hit_test(&st, (int)PEEK_X + 60,  (int)PEEK_Y + 405, &hit) && hit.kind == UI_HIT_PEEK_FT);
     assert(gx9_ui_hit_test(&st, 400, 200, &hit) && hit.kind == UI_HIT_PEEK);
 
-    assert(gx9_ui_hit_test(&st, PEEK_X+439, PEEK_Y+26, &hit) && hit.kind==UI_HIT_FILM_NEXT);
-    assert(gx9_ui_hit_test(&st, PEEK_X+440, PEEK_Y+26, &hit) && hit.kind==UI_HIT_PEEK);
+    /* Verify Film Halation engine: zero-highlight dark frame untouched, specular highlight blooms warm red-orange! */
+    {
+        enum { HW = 320, HH = 240 };
+        u8 *hy = calloc(HW * HH, 1);
+        u8 *hc = calloc(HW * HH, 1);
+        memset(hy, 40, HW * HH);
+        gx9_post_apply_halation_yuv(hy, hc, 0u, HW, HH, HW, 6);
+        for (int i = 0; i < HW * HH; i++) assert(hy[i] == 40 && hc[i] == 0);
+        /* Place bright specular lamp in center (152..168, 112..128) */
+        for (int y = 112; y < 128; y++)
+            for (int x = 152; x < 168; x++)
+                hy[y * HW + x] = 252;
+        gx9_post_apply_halation_yuv(hy, hc, 0u, HW, HH, HW, 7);
+        /* Check surrounding dark ring (x=146, y=120) and vertical ring (x=160, y=106) gained warm crimson-orange glow */
+        int halo_y  = hy[120 * HW + 146];
+        int halo_cb = (i8)hc[120 * HW + 146];
+        int halo_cr = (i8)hc[120 * HW + 147];
+        int vhalo_y  = hy[106 * HW + 160];
+        int vhalo_cr = (i8)hc[106 * HW + 161];
+        assert(halo_y > 42 && halo_cb < -2 && halo_cr > 4);
+        assert(vhalo_y > 42 && vhalo_cr > 4);
+        /* Far dark corner (x=10, y=10) remains untouched! */
+        assert(hy[10 * HW + 10] == 40 && hc[10 * HW + 10] == 0 && hc[10 * HW + 11] == 0);
+        free(hy); free(hc);
+        printf("  [PASS] gx9_post Halation: dark-frame skip=exact, specular halo H(Y=%d Cb=%d Cr=%+d) V(Y=%d Cr=%+d)\n",
+               halo_y, halo_cb, halo_cr, vhalo_y, vhalo_cr);
+    }
+
     st.peek=0;
     st.page=UI_PAGE_ADJUST;
     u32 probe[16*16];
@@ -591,8 +650,8 @@ static void test_fn1_peek_bar(void)
     }
     free(peek_buf);
     free(ui_blob);
-    printf("  [PASS] gx9_ui v14.1: 720x52 Fn1 peek bar rendered (name_fg=%dpx, pct_fg=%dpx) & peek touch hit-test verified!\n",
-           name_fg, pct_fg);
+    printf("  [PASS] gx9_ui v15.1: 248x432 left semi-transparent vertical LUT preview rendered (fg=%dpx) & touch hit-test verified!\n",
+           list_fg);
 }
 
 static void test_watermark_zero_stretch(void)
@@ -623,7 +682,7 @@ static void test_watermark_zero_stretch(void)
 
 int main(int argc, char **argv)
 {
-    printf("Running NOVAX9-Port v14.1 host verification suite...\n");
+    printf("Running NOVAX9-Port v15.0 RC2 host verification suite...\n");
     test_isp();
     test_cube_file();
     if (argc > 1) test_novaluts(argv[1]);
@@ -634,6 +693,6 @@ int main(int argc, char **argv)
     test_live_controls();
     test_custom_hud();
     test_fn1_peek_bar();
-    printf("ALL v14.1 HOST TESTS PASSED!\n");
+    printf("ALL v15.0 RC2 HOST TESTS PASSED!\n");
     return 0;
 }

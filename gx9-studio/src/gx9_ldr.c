@@ -18,6 +18,8 @@
 #include "gx9_hud.h"
 #include "gx9_live.h"
 #include "gx9_level.h"
+#include "gx9_hist.h"
+#include "gx9_lcd.h"
 #include "gx9_grain.h"
 #include "gx9_grade.h"
 #include "gx9_post.h"
@@ -44,6 +46,7 @@
 #define EV_FDIAL_INC     0x40000000u
 #define EV_FDIAL_DEC     0x20000000u
 #define EV_CLOSE_MENU   0x10000000u
+#define EV_OPEN_PEEK    0x01000000u
 
 /* Swallow ONLY UI navigation keys when menu is open — NEVER swallow power switch, mode dial, or shutter! */
 #define NAV_SWALLOW_MASK (GX9_K_LEFT | GX9_K_RIGHT | GX9_K_UP | GX9_K_DOWN | \
@@ -67,7 +70,6 @@
 #define DIFF_LOG_SD     "A:\\GX9DIFF4.LOG"
 #define SHOT_LOG_SD     "A:\\GX9SHOT.LOG"
 #define WAKE_LOG_SD     "A:\\GX9WAKE.LOG"
-#define HIST_LOG_SD     "A:\\GX9HIST.LOG"
 
 #define EV_TOUCH_FLAG   0x08000000u /* packed: (st<<24)|(x<<12)|y in future HW touch hook */
 
@@ -187,11 +189,48 @@ typedef struct {
 } gx9_ldr_state_t;
 
 volatile gx9_ldr_state_t g_ldr;
+static u32 s_prev_step_tick;
+typedef struct {
+    volatile u8  active;
+    volatile u8  tgt_n;
+    volatile u16 cur_idx;
+    volatile u16 total;
+    volatile u16 pct;
+    volatile u32 last_draw_tick;
+} gx9_cvt_prog_t;
+static gx9_cvt_prog_t g_cvt_prog;
+static volatile u32   g_cvt_osd_lock;
+
+static void gx9_paint_cvt_screen(u32 fb);
+
+/* Successful chunks prove that the same UI task is making progress.
+ * Preserve the watchdog if a read actually stalls. */
+void gx9_cube_progress(void){
+    u32 now=sys_ticks();
+    g_ldr.heartbeat=0;
+    g_ldr.last_alive_tick=now;
+    if(g_ldr.open)s_prev_step_tick=now;
+}
+
+void gx9_cube_progress_pct(u32 file_permille)
+{
+    gx9_cube_progress();
+    if (!g_cvt_prog.active || g_cvt_prog.total == 0u) return;
+    if (file_permille > 1000u) file_permille = 1000u;
+    u32 done_files = (g_cvt_prog.cur_idx > 0u) ? (u32)(g_cvt_prog.cur_idx - 1u) : 0u;
+    u32 overall = (done_files * 1000u + file_permille) / (u32)g_cvt_prog.total;
+    if (overall > 1000u) overall = 1000u;
+    g_cvt_prog.pct = (u16)overall;
+    u32 now = sys_ticks();
+    if (now - g_cvt_prog.last_draw_tick >= 120u) {
+        gx9_paint_cvt_screen(GX9_OSD0);
+        gx9_paint_cvt_screen(GX9_OSD1);
+    }
+}
 
 static gx9_cat_t      g_cats[MAX_CATS];
 static gx9_lut_meta_t g_lut_meta[MAX_LUTS];
 static u16            g_nlut_rec_idx[MAX_LUTS];
-static u8             g_nlut_raw_buf[NLUT_DATA_LEN];
 static gx9_lut_blob_t g_raw_lut;
 static gx9_lut_blob_t g_lut_buf[2];
 static u8             g_id_y[729];
@@ -205,7 +244,8 @@ static u32            g_lut_serial;
 static u32            g_loaded_slot;
 static u32            g_data_offset;
 static u32            g_pack_lut_count;
-static char           g_cube_paths[MAX_SD_CUBES][24];
+#include "gx9_catalog.h"
+#include "gx9_index.h"
 
 /* Active recipe, 384-slot bank, UI prefs & Watermark config */
 static gx9_recipe_t   g_cur_rec;
@@ -222,6 +262,7 @@ static gx9_cfg_t      g_cfg_io;
 /* Shared 54.0 KiB band/scratch buffer (also serves .cube work, peek slices & diag!) */
 static gx9_ui_state_t g_ui;
 static gx9_strength_hold_t g_strength_hold;
+static gx9_strength_hold_t g_cal_lr_hold;
 static u32            g_band_buf[UI_BAND_H][UI_SCR_W];        /*  55,296 B (54.0 KiB) */
 static u32            g_zero_row[UI_CLEAR_CHUNK];
 static u8             g_nvui_mem[NOVAUI_MAX_SZ];              /* 319,488 B (312 KiB) */
@@ -261,20 +302,17 @@ static volatile u32 g_live_orient;      /* WM_ORIENT_LANDSCAPE / PORTRAIT_CW / P
 static volatile u32 g_live_accel_ok;
 static volatile u32 g_shot_orient;      /* snapshotted at shutter moment for Adaptive Portrait Watermark! */
 
-/* Custom 3:2 Minimalist Hasselblad Live View HUD state & PIC1 histogram cache */
+/* Custom 3:2 Minimalist Hasselblad Live View HUD state */
 static gx9_hud_state_t g_hud_st;
-static u32             g_hud_pic1_addr;
-static u32             g_hud_pic1_desc;
 static volatile u32    g_last_hud_swap_tick;
 static volatile u32    g_vis_masked_cnt;
 static volatile u8     g_hud_native_modal;
 static volatile u8     g_hud_qmenu_req;
 static volatile u32    g_hud_qmenu_tick;
-static u8              s_hist_log_done;
 
-/* 10 KiB main stack + 6 KiB dedicated resurrect stack = SAME 16 KiB total (zero extra BSS, zero stack aliasing!) */
+/* 6 KiB main stack + 4 KiB dedicated resurrect stack */
 static u32 g_task_stack[1536];      /* 6.0 KiB (max frame < 1.4 KiB -> >4.5 KiB headroom) */
-static u32 g_resurrect_stack[1280]; /* 5.0 KiB warm Eco-Sleep resurrection stack */
+static u32 g_resurrect_stack[1024]; /* 4.0 KiB warm Eco-Sleep resurrection stack */
 static volatile u32 g_last_resurrect_tick;
 static volatile u32 g_resurrect_busy;
 static volatile u32 g_wake_nudges;
@@ -290,11 +328,49 @@ static int fs_card_was = 1;
 
 static u32 prev_raw;
 static u32 hold_scans;
+static u32 disp_hold_scans;
+static u32 disp_combo_fired;
 static u32 replay_bits;
 static u32 replay_scans;
 static u32 wait_release;
 static u32 wait_release_scans;
 static u32 combo_fired;
+
+/* Non-destructive Shelf browse cursor, Peek origin flags & SD LUT Manager state */
+static u32  g_browse_cat;
+static u32  g_browse_slot;
+static u8   g_peek_from_lv;
+static u8   g_peek_ret_page;
+static u8   g_ft_from_peek;
+static u32  g_cube_en_mask = 0x00ffffffu;
+static u8   g_cube_sizes[MAX_SD_CUBES];
+static u8   g_lmgr_target_n = 17u;
+static u32  g_lmgr_dis_hashes[MAX_SD_CUBES];
+static u32  g_lmgr_dis_cnt;
+static u32  g_lmgr_name_hashes[MAX_SD_CUBES];
+static char g_lmgr_names[MAX_SD_CUBES][22];
+static u32  g_lmgr_name_cnt;
+
+#define LMGR_PATH_SD  "A:\\GX9LMGR.BIN"
+#define LMGR_MAGIC_V1 0x52474d4cu /* "LMGR" */
+#define LMGR_MAGIC_V2 0x3252474du /* "MGR2" */
+
+typedef struct {
+    u32 magic;
+    u32 count;
+    u32 hashes[MAX_SD_CUBES];
+    u32 checksum;
+} gx9_lmgr_v1_t;
+
+typedef struct {
+    u32  magic;
+    u32  count;
+    u32  hashes[MAX_SD_CUBES];
+    u32  name_count;
+    u32  name_hashes[MAX_SD_CUBES];
+    char names[MAX_SD_CUBES][22];
+    u32  checksum;
+} gx9_lmgr_v2_t;
 
 extern volatile u32 g_grain_armed;
 
@@ -402,6 +478,7 @@ static void init_default_prefs(void)
     g_prefs.lang          = UI_LANG_CN;
     g_prefs.custom_hud_on = 0u;
 
+    g_ui.logo=0;
     g_wm.enabled = 0u;
     g_wm.style   = WM_STYLE_WHITE_BAR;
     g_wm.pos     = WM_POS_BR;
@@ -521,6 +598,8 @@ void gx9_key_after(u8 *evt)
         wait_release = 0u;
         wait_release_scans = 0u;
         hold_scans = 0u;
+        disp_hold_scans = 0u;
+        disp_combo_fired = 0u;
         replay_scans = 0u;
         combo_fired = 0u;
         prev_raw = raw;
@@ -553,6 +632,8 @@ void gx9_key_after(u8 *evt)
         *rep_p  &= ~NAV_SWALLOW_MASK;
         replay_scans = 0u;
         hold_scans   = 0u;
+        disp_hold_scans = 0u;
+        disp_combo_fired = 0u;
         combo_fired  = 0u;
         wait_release = 1u;
         wait_release_scans = 0u;
@@ -574,13 +655,15 @@ void gx9_key_after(u8 *evt)
         wait_release_scans = 0u;
     }
 
-    /* Screen-gated long-press MENU/SET (~0.5s): ONLY intercept in plain Live View (0x1001)!
-     * Prevents stuck MENU state when camera enters Eco-Sleep, Playback, or Native Menu! */
+    /* Screen-gated long-press MENU (~0.5s) -> NOVA Home, long-press DISP (~0.5s) -> Film Preview!
+     * ONLY intercept in plain Live View (0x1001) so Playback / Native Menu / Eco-Sleep are untouched. */
     if (gx9_st_ui_screen() != 0x1001) {
-        hold_scans   = 0u;
-        combo_fired  = 0u;
-        replay_scans = 0u;
-        prev_raw     = raw;
+        hold_scans       = 0u;
+        combo_fired      = 0u;
+        disp_hold_scans  = 0u;
+        disp_combo_fired = 0u;
+        replay_scans     = 0u;
+        prev_raw         = raw;
         return;
     }
 
@@ -589,6 +672,8 @@ void gx9_key_after(u8 *evt)
         g_hud_qmenu_req = 1u;
     }
     if (raw & GX9_K_MENU) {
+        disp_hold_scans = 0u;
+        disp_combo_fired = 0u;
         if (!combo_fired) {
             hold_scans++;
             *held_p &= ~GX9_K_MENU;
@@ -616,6 +701,37 @@ void gx9_key_after(u8 *evt)
         }
         hold_scans  = 0u;
         combo_fired = 0u;
+
+        /* Long-press DISP in normal Live View (Stock or Custom HUD) -> directly open Film Preview! */
+        if (raw & GX9_K_DISP) {
+            if (!disp_combo_fired) {
+                disp_hold_scans++;
+                *held_p &= ~GX9_K_DISP;
+                *pres_p &= ~GX9_K_DISP;
+                *rel_p  &= ~GX9_K_DISP;
+                *rep_p  &= ~GX9_K_DISP;
+                if (disp_hold_scans >= HOLD_SCANS) {
+                    disp_combo_fired = 1u;
+                    disp_hold_scans  = 0u;
+                    g_ldr.open       = 1u;
+                    wait_release     = 1u;
+                    wait_release_scans = 0u;
+                    q_push(EV_OPEN_PEEK);
+                }
+            } else {
+                *held_p &= ~GX9_K_DISP;
+                *pres_p &= ~GX9_K_DISP;
+                *rel_p  &= ~GX9_K_DISP;
+                *rep_p  &= ~GX9_K_DISP;
+            }
+        } else {
+            if (disp_hold_scans && !disp_combo_fired) {
+                replay_bits  = GX9_K_DISP;
+                replay_scans = 8u;
+            }
+            disp_hold_scans  = 0u;
+            disp_combo_fired = 0u;
+        }
     }
 
     if (replay_scans) {
@@ -651,6 +767,8 @@ int gx9_touch_after(int r, volatile void *t_ptr)
         g_touch_dbg_ok = 1u;
     }
     int mine = (g_ldr.open && g_prefs.touch_on && !g_ldr.disabled_session) ? 1 : 0;
+    /* A fresh press belongs to the current screen even if the previous release was lost. */
+    if(mine && r && t->st==1u)g_touch_fw_down=0u;
     if (g_touch_fw_down || (!mine && !g_touch_hold)) {
         if (r) {
             /* v12.0: Panasonic's 3 native right-edge Fn touch tabs stay 100% untouched in factory positions -> zero remap! */
@@ -838,7 +956,7 @@ static int gx9_save_cfg_path(const char *path)
     io->active_slot = (u16)g_ldr.active_slot;
     io->active_cat  = (u16)g_ldr.active_cat;
     io->lut_enabled  = (u8)(g_ldr.lut_enabled ? 1u : 0u);
-    io->reserved_ovl = 0u;
+    io->reserved_ovl = g_ui.logo ? 0x4c : 0;
     io->fav_count    = (u16)g_ldr.fav_count;
     io->prefs       = g_prefs;
     io->wm          = g_wm;
@@ -891,6 +1009,7 @@ static int gx9_load_cfg_path(const char *path)
         if (g_prefs.lang >= UI_LANG_COUNT) g_prefs.lang = UI_LANG_CN;
         g_prefs.custom_hud_on = (g_prefs.custom_hud_on == 1u) ? 1u : 0u;
         g_wm = io->wm;
+        g_ui.logo=(io->version==CFG_VER && io->reserved_ovl==0x4c);
         if (migrated_v9) {
             if (g_wm.ap_idx == 0u && g_wm.tv_idx == 0u && g_wm.iso_idx == 0u) {
                 g_wm.ap_idx  = WM_EXIF_AUTO;
@@ -930,34 +1049,254 @@ static int gx9_load_cfg_path(const char *path)
     return -3;
 }
 
+/* ---- 4b. SD Card LUT Manager (Enabled/Disabled Filter persisted in A:\GX9LMGR.BIN) ---- */
+static u32 lmgr_path_hash(u32 ci)
+{
+    if (ci >= MAX_SD_CUBES) return 0u;
+    const char *p = g_cube_paths[ci];
+    u32 len = 0u;
+    while (len < GX9_PATH_SIZE && p[len]) len++;
+    return len ? group_hash((const u8 *)p, len) : 0u;
+}
+
+static int lmgr_hash_disabled(u32 h)
+{
+    if (!h) return 0;
+    for (u32 i = 0u; i < g_lmgr_dis_cnt && i < MAX_SD_CUBES; i++) {
+        if (g_lmgr_dis_hashes[i] == h) return 1;
+    }
+    return 0;
+}
+
+static void lmgr_rebuild_mask(void)
+{
+    u32 mask = 0u;
+    for (u32 i = 0u; i < g_ldr.cube_count && i < MAX_SD_CUBES; i++) {
+        u32 h = lmgr_path_hash(i);
+        if (!lmgr_hash_disabled(h)) mask |= (1u << i);
+    }
+    g_cube_en_mask = mask;
+}
+
+static void lmgr_load(void)
+{
+    g_lmgr_dis_cnt  = 0u;
+    g_lmgr_name_cnt = 0u;
+    if (!gx9_nova_fs_ok()) { lmgr_rebuild_mask(); return; }
+    void *fp = fw_fopen(LMGR_PATH_SD, "r");
+    if (!fp) { lmgr_rebuild_mask(); return; }
+    gx9_lmgr_v2_t f;
+    u32 n = fw_fread(&f, sizeof(f), fp);
+    fw_fclose(fp);
+    if (n == sizeof(f) && f.magic == LMGR_MAGIC_V2 &&
+        f.count <= MAX_SD_CUBES && f.name_count <= MAX_SD_CUBES &&
+        f.checksum == group_hash((const u8 *)&f, sizeof(f) - 4u)) {
+        g_lmgr_dis_cnt = f.count;
+        for (u32 i = 0u; i < f.count; i++) g_lmgr_dis_hashes[i] = f.hashes[i];
+        g_lmgr_name_cnt = f.name_count;
+        for (u32 i = 0u; i < f.name_count; i++) {
+            g_lmgr_name_hashes[i] = f.name_hashes[i];
+            for (u32 j = 0u; j < 21u; j++) g_lmgr_names[i][j] = f.names[i][j];
+            g_lmgr_names[i][21] = '\0';
+        }
+    } else if (n == sizeof(gx9_lmgr_v1_t)) {
+        const gx9_lmgr_v1_t *v1 = (const gx9_lmgr_v1_t *)(const void *)&f;
+        if (v1->magic == LMGR_MAGIC_V1 && v1->count <= MAX_SD_CUBES &&
+            v1->checksum == group_hash((const u8 *)v1, sizeof(*v1) - 4u)) {
+            g_lmgr_dis_cnt = v1->count;
+            for (u32 i = 0u; i < v1->count; i++) g_lmgr_dis_hashes[i] = v1->hashes[i];
+        }
+    }
+    lmgr_rebuild_mask();
+}
+
+static void lmgr_save(void)
+{
+    gx9_lmgr_v2_t f;
+    u8 *p = (u8 *)&f;
+    for (u32 i = 0u; i < sizeof(f); i++) p[i] = 0u;
+    f.magic      = LMGR_MAGIC_V2;
+    f.count      = (g_lmgr_dis_cnt <= MAX_SD_CUBES) ? g_lmgr_dis_cnt : MAX_SD_CUBES;
+    f.name_count = (g_lmgr_name_cnt <= MAX_SD_CUBES) ? g_lmgr_name_cnt : MAX_SD_CUBES;
+    for (u32 i = 0u; i < f.count; i++) f.hashes[i] = g_lmgr_dis_hashes[i];
+    for (u32 i = 0u; i < f.name_count; i++) {
+        f.name_hashes[i] = g_lmgr_name_hashes[i];
+        for (u32 j = 0u; j < 21u; j++) { f.names[i][j] = g_lmgr_names[i][j]; if (!g_lmgr_names[i][j]) break; }
+    }
+    f.checksum = group_hash((const u8 *)&f, sizeof(f) - 4u);
+    if (gx9_nova_fs_ok() && !gx9_st_card_protected()) {
+        void *fp = fw_fopen(LMGR_PATH_SD, "w");
+        if (fp) {
+            fw_fwrite(&f, sizeof(f), fp);
+            fw_fclose(fp);
+        }
+    }
+}
+
+static const char *lmgr_find_name(u32 h)
+{
+    if (!h) return (const char *)0;
+    for (u32 i = 0u; i < g_lmgr_name_cnt && i < MAX_SD_CUBES; i++) {
+        if (g_lmgr_name_hashes[i] == h && g_lmgr_names[i][0]) return g_lmgr_names[i];
+    }
+    return (const char *)0;
+}
+
+static void lmgr_set_name(u32 h, const char *name)
+{
+    if (!h) return;
+    int pos = -1;
+    for (u32 i = 0u; i < g_lmgr_name_cnt && i < MAX_SD_CUBES; i++) {
+        if (g_lmgr_name_hashes[i] == h) { pos = (int)i; break; }
+    }
+    if (!name || !name[0]) {
+        if (pos >= 0) {
+            for (u32 i = (u32)pos; i + 1u < g_lmgr_name_cnt; i++) {
+                g_lmgr_name_hashes[i] = g_lmgr_name_hashes[i + 1u];
+                for (u32 j = 0u; j < 22u; j++) g_lmgr_names[i][j] = g_lmgr_names[i + 1u][j];
+            }
+            g_lmgr_name_cnt--;
+        }
+    } else {
+        if (pos < 0) {
+            if (g_lmgr_name_cnt >= MAX_SD_CUBES) return;
+            pos = (int)g_lmgr_name_cnt++;
+            g_lmgr_name_hashes[pos] = h;
+        }
+        u32 j = 0u;
+        while (j < RENAME_MAX && name[j]) { g_lmgr_names[pos][j] = name[j]; j++; }
+        g_lmgr_names[pos][j] = '\0';
+    }
+    lmgr_save();
+}
+
+static void lmgr_set_disabled_hash(u32 h, int dis)
+{
+    if (!h) return;
+    int pos = -1;
+    for (u32 i = 0u; i < g_lmgr_dis_cnt && i < MAX_SD_CUBES; i++) {
+        if (g_lmgr_dis_hashes[i] == h) { pos = (int)i; break; }
+    }
+    if (dis) {
+        if (pos < 0 && g_lmgr_dis_cnt < MAX_SD_CUBES) g_lmgr_dis_hashes[g_lmgr_dis_cnt++] = h;
+    } else if (pos >= 0) {
+        for (u32 i = (u32)pos; i + 1u < g_lmgr_dis_cnt; i++) g_lmgr_dis_hashes[i] = g_lmgr_dis_hashes[i + 1u];
+        g_lmgr_dis_cnt--;
+    }
+}
+
+static void lmgr_toggle_idx(u32 ci)
+{
+    if (ci >= g_ldr.cube_count || ci >= MAX_SD_CUBES) return;
+    u32 h = lmgr_path_hash(ci);
+    int cur_on = ((g_cube_en_mask >> ci) & 1u) ? 1 : 0;
+    lmgr_set_disabled_hash(h, cur_on ? 1 : 0);
+    lmgr_rebuild_mask();
+    lmgr_save();
+}
+
+static void lmgr_toggle_all(void)
+{
+    if (g_ldr.cube_count == 0u) return;
+    u32 en = 0u;
+    for (u32 i = 0u; i < g_ldr.cube_count && i < MAX_SD_CUBES; i++) {
+        if ((g_cube_en_mask >> i) & 1u) en++;
+    }
+    int disable_all = (en == g_ldr.cube_count) ? 1 : 0;
+    g_lmgr_dis_cnt = 0u;
+    if (disable_all) {
+        for (u32 i = 0u; i < g_ldr.cube_count && i < MAX_SD_CUBES; i++) {
+            lmgr_set_disabled_hash(lmgr_path_hash(i), 1);
+        }
+    }
+    lmgr_rebuild_mask();
+    lmgr_save();
+}
+
+static u32 gx9_enabled_cube_count(void)
+{
+    u32 cnt = 0u;
+    for (u32 i = 0u; i < g_ldr.cube_count && i < MAX_SD_CUBES; i++) {
+        if ((g_cube_en_mask >> i) & 1u) cnt++;
+    }
+    return cnt;
+}
+
+static u32 gx9_enabled_cube_slot_at(u32 idx)
+{
+    u32 k = 0u;
+    for (u32 i = 0u; i < g_ldr.cube_count && i < MAX_SD_CUBES; i++) {
+        if ((g_cube_en_mask >> i) & 1u) {
+            if (k == idx) return g_pack_lut_count + i;
+            k++;
+        }
+    }
+    return 0xffffffffu;
+}
+
+static int gx9_enabled_cube_pos_of(u32 slot)
+{
+    if (slot < g_pack_lut_count) return -1;
+    u32 target = slot - g_pack_lut_count;
+    if (target >= g_ldr.cube_count || target >= MAX_SD_CUBES) return -1;
+    u32 k = 0u;
+    for (u32 i = 0u; i < g_ldr.cube_count && i < MAX_SD_CUBES; i++) {
+        if ((g_cube_en_mask >> i) & 1u) {
+            if (i == target) return (int)k;
+            k++;
+        }
+    }
+    return -1;
+}
+
 /* ---- 5. Zero-Flicker Sentinel + Dirty-Rect Cache-Coherent UI Composite ---- */
 static void gx9_ui_refresh_state(void)
 {
     gx9_update_rtc_strings();
     gx9_sample_live_exif(&g_ui.live_exif, (const u8 *)0);
-    u32 slot = g_ldr.active_slot;
-    u32 cid  = g_ldr.active_cat;
-    g_ui.lut_enabled = g_ldr.lut_enabled;
-    g_ui.sd_busy     = g_ldr.sd_busy;
-    g_ui.assist_mode = g_ldr.assist_mode;
-    g_ui.cat_count   = g_ldr.cat_count;
-    g_ui.active_cat  = cid;
-    g_ui.fav_count   = g_ldr.fav_count;
-    g_ui.cube_count  = g_ldr.cube_count;
-    g_ui.total_luts  = g_ldr.lut_count;
-    g_ui.grain_shots = g_ldr.grain_shots;
-    g_ui.wm_shots    = g_ldr.wm_shots;
-    g_ui.key_ok      = g_ldr.key_hook_ok;
-    g_ui.hud_ok      = g_ldr.hud_hook_ok;
-    g_ui.isp_ok      = g_ldr.isp_hook_ok;
-    g_ui.grain_ok    = g_ldr.grain_hook_ok;
-    g_ui.assets_ok   = g_ldr.ui_assets_ok;
-    g_ui.touch_ok    = g_ldr.touch_hook_ok;
-    g_ui.ram_free_kb = (0x047df000u > (u32)__bss_end) ? ((0x047df000u - (u32)__bss_end) / 1024u) : 0u;
-    g_ui.is_fav      = (fav_find(slot) >= 0) ? 1u : 0u;
-    g_ui.rec         = g_cur_rec;
-    g_ui.prefs       = g_prefs;
-    g_ui.wm          = g_wm;
+    int on_shelf = (g_ldr.open && !g_ui.peek && g_ui.page == UI_PAGE_SHELF) ? 1 : 0;
+    u32 slot = on_shelf ? g_browse_slot : g_ldr.active_slot;
+    u32 cid  = on_shelf ? g_browse_cat  : g_ldr.active_cat;
+    u32 en_cubes = gx9_enabled_cube_count();
+    g_ui.lut_enabled        = g_ldr.lut_enabled;
+    g_ui.sd_busy            = g_ldr.sd_busy;
+    g_ui.assist_mode        = g_ldr.assist_mode;
+    g_ui.cat_count          = g_ldr.cat_count;
+    g_ui.active_cat         = cid;
+    g_ui.fav_count          = g_ldr.fav_count;
+    g_ui.cube_count         = g_ldr.cube_count;
+    g_ui.cube_enabled_count = en_cubes;
+    g_ui.total_luts         = g_ldr.lut_count;
+    g_ui.grain_shots        = g_ldr.grain_shots;
+    g_ui.wm_shots           = g_ldr.wm_shots;
+    g_ui.key_ok             = g_ldr.key_hook_ok;
+    g_ui.hud_ok             = g_ldr.hud_hook_ok;
+    g_ui.isp_ok             = g_ldr.isp_hook_ok;
+    g_ui.grain_ok           = g_ldr.grain_hook_ok;
+    g_ui.assets_ok          = g_ldr.ui_assets_ok;
+    g_ui.touch_ok           = g_ldr.touch_hook_ok;
+    g_ui.ram_free_kb        = (0x047df000u > (u32)__bss_end) ? ((0x047df000u - (u32)__bss_end) / 1024u) : 0u;
+    g_ui.is_fav             = (fav_find(slot) >= 0) ? 1u : 0u;
+    g_ui.rec                = g_cur_rec;
+    g_ui.prefs              = g_prefs;
+    g_ui.wm                 = g_wm;
+
+    /* Populate LUT Manager snapshot */
+    u8 tgt_n = (g_lmgr_target_n == 9u) ? 9u : 17u;
+    g_ui.lmgr_count       = (g_ldr.cube_count <= MAX_SD_CUBES) ? g_ldr.cube_count : MAX_SD_CUBES;
+    g_ui.lmgr_enabled_cnt = en_cubes;
+    g_ui.lmgr_en_mask     = g_cube_en_mask;
+    g_ui.lmgr_target_n    = tgt_n;
+    u32 hi_cnt = 0u;
+    for (u32 i = 0u; i < g_ui.lmgr_count; i++) {
+        u32 s = g_pack_lut_count + i;
+        g_ui.lmgr_names[i] = (s < g_ldr.lut_count) ? g_lut_meta[s].name : "";
+        g_ui.lmgr_sizes[i] = g_cube_sizes[i];
+        if (g_cube_sizes[i] > tgt_n) hi_cnt++;
+    }
+    g_ui.lmgr_hi_cnt = hi_cnt;
+    if (g_ui.lmgr_count > 0u && g_ui.lmgr_row >= g_ui.lmgr_count) g_ui.lmgr_row = g_ui.lmgr_count - 1u;
+    if (g_ui.lmgr_count == 0u) { g_ui.lmgr_row = 0u; g_ui.lmgr_scroll = 0u; }
 
     /* Populate bilingual category tabs + counts: ALWAYS show ★ Favorites first & My LUTs last! */
     int is_en = (g_prefs.lang == UI_LANG_EN) ? 1 : 0;
@@ -975,7 +1314,7 @@ static void gx9_ui_refresh_state(void)
     if (tc < 12u) {
         g_ui.tab_names[tc]  = is_en ? "My LUTs" : "我的 LUT";
         g_ui.tab_ids[tc]    = CAT_MYLUT_ID;
-        g_ui.tab_counts[tc] = (u16)g_ldr.cube_count;
+        g_ui.tab_counts[tc] = (u16)en_cubes;
         tc++;
     }
     g_ui.tab_count = tc;
@@ -992,9 +1331,9 @@ static void gx9_ui_refresh_state(void)
         g_ui.cat_name_en  = "CUSTOM .CUBE";
         g_ui.cat_name_cn  = is_en ? "My LUTs" : "我的 LUT";
         g_ui.cat_color    = NOVA_RGBA(212, 168, 72, 255);
-        total_cat         = g_ldr.cube_count;
-        cur_pos           = (total_cat > 0u && slot >= g_pack_lut_count && slot < g_pack_lut_count + total_cat)
-                            ? (slot - g_pack_lut_count) : 0u;
+        total_cat         = en_cubes;
+        int ep            = (total_cat > 0u) ? gx9_enabled_cube_pos_of(slot) : -1;
+        cur_pos           = (ep >= 0) ? (u32)ep : 0u;
     } else if (g_ldr.cat_count > 0u && cid < g_ldr.cat_count) {
         const gx9_cat_t *c = &g_cats[cid];
         g_ui.cat_name_en  = c->name;
@@ -1020,7 +1359,7 @@ static void gx9_ui_refresh_state(void)
     for (u32 i = 0u; i < SHELF_PER_PAGE && (base_pos + i) < total_cat; i++) {
         u32 t_slot;
         if (cid == CAT_FAV_ID)        t_slot = (u32)g_favs[base_pos + i];
-        else if (cid == CAT_MYLUT_ID) t_slot = g_pack_lut_count + base_pos + i;
+        else if (cid == CAT_MYLUT_ID) t_slot = gx9_enabled_cube_slot_at(base_pos + i);
         else                          t_slot = g_cats[cid].start_idx + base_pos + i;
         if (t_slot >= g_ldr.lut_count) break;
         const char *tc_en = (g_lut_meta[t_slot].cat_id < g_ldr.cat_count) ? g_cats[g_lut_meta[t_slot].cat_id].name : "";
@@ -1029,11 +1368,34 @@ static void gx9_ui_refresh_state(void)
         t->slot      = (u16)t_slot;
         t->can_id    = (u8)gx9_ui_pick_canister(tc_en, t->name, (int)(g_lut_meta[t_slot].flags & 1u));
         t->is_fav    = (u8)((fav_find(t_slot) >= 0) ? 1u : 0u);
-        t->is_active = (u8)((t_slot == slot) ? 1u : 0u);
+        t->is_active = (u8)((t_slot == g_ldr.active_slot && g_ldr.lut_enabled) ? 1u : 0u);
     }
     g_ui.shelf_tile_count = cnt_on_page;
     if (cnt_on_page == 0u && g_ui.page == UI_PAGE_SHELF) {
         g_ui.shelf_focus_cat = 1u;
+    }
+
+    /* Populate Left Semi-Transparent Vertical LUT List snapshot (PEEK_VISIBLE = 7 rows) */
+    {
+        u32 psc = 0u;
+        if (total_cat > PEEK_VISIBLE) {
+            if (cur_pos > (PEEK_VISIBLE / 2u)) psc = cur_pos - (PEEK_VISIBLE / 2u);
+            if (psc > total_cat - PEEK_VISIBLE) psc = total_cat - PEEK_VISIBLE;
+        }
+        g_ui.peek_scroll  = psc;
+        g_ui.peek_count   = 0u;
+        g_ui.peek_sel_vis = 0u;
+        for (u32 i = 0u; i < PEEK_VISIBLE && (psc + i) < total_cat; i++) {
+            u32 t_slot;
+            if (cid == CAT_FAV_ID)        t_slot = (u32)g_favs[psc + i];
+            else if (cid == CAT_MYLUT_ID) t_slot = gx9_enabled_cube_slot_at(psc + i);
+            else                          t_slot = g_cats[cid].start_idx + psc + i;
+            if (t_slot >= g_ldr.lut_count) break;
+            g_ui.peek_names[g_ui.peek_count] = g_lut_meta[t_slot].name;
+            g_ui.peek_slots[g_ui.peek_count] = (u16)t_slot;
+            if (psc + i == cur_pos) g_ui.peek_sel_vis = g_ui.peek_count;
+            g_ui.peek_count++;
+        }
     }
 
     if (g_ldr.lut_count > 0u && slot < g_ldr.lut_count) {
@@ -1382,8 +1744,6 @@ static void gx9_hud_refresh_state(void)
     k = 0u; while (fn[k] && k < 27u) { g_hud_st.film_name[k] = fn[k]; k++; } g_hud_st.film_name[k] = '\0';
     k = 0u; while (g_ui.clock_str[k] && k < 7u) { g_hud_st.clock_str[k] = g_ui.clock_str[k]; k++; } g_hud_st.clock_str[k] = '\0';
 
-    int h_ok = gx9_hud_sample_live_hist(g_hud_st.hist, &g_hud_pic1_addr, &g_hud_pic1_desc);
-    g_hud_st.hist_valid = (u8)(h_ok ? 1u : 0u);
 }
 
 static void gx9_vis_reapply_out(u32 out)
@@ -1776,11 +2136,43 @@ static void gx9_clear_fullscreen_both(void)
  *   - GX9_VOU_SCAN_PTR0 (0x07f981a8) holds the INCOMING BACK buffer (e.g. 19db0800 -> GX9_OSD1) about to flip!
  *   - Painting `incoming` BEFORE 0x0483dec6 flips it ensures the dirty camera back buffer NEVER hits the LCD!
  *   - Combined with gx9_vis_tramp @ 0x0407f9aa zeroing Planes A/B/C while menu open -> 0% flicker, 0% bleed! */
+static void gx9_paint_cvt_screen(u32 fb)
+{
+    if (!fb) return;
+    for (u32 w = 0u; w < 20u && g_cvt_osd_lock; w++) dly_tsk(1u);
+    if (g_cvt_osd_lock) return;
+    g_cvt_osd_lock = 1u;
+    __asm__ volatile("dmb sy" ::: "memory");
+    gx9_get_disp_geom(&g_disp_cur);
+    u32 stride_px = (g_disp_cur.stride_b >= 1024u) ? (g_disp_cur.stride_b >> 2) : UI_SCR_W;
+    gx9_ui_draw_cvt_fb((u32 *)fb, g_disp_cur.w, g_disp_cur.h, stride_px,
+                       g_prefs.theme, (g_prefs.lang == UI_LANG_EN) ? 1 : 0,
+                       g_cvt_prog.tgt_n, g_cvt_prog.cur_idx, g_cvt_prog.total, g_cvt_prog.pct);
+    g_cvt_prog.last_draw_tick = sys_ticks();
+    __asm__ volatile("dmb sy" ::: "memory");
+    g_cvt_osd_lock = 0u;
+}
+
 void gx9_hud_before(void)
 {
     if (g_ldr.disabled_session) return;
     if (g_ldr.heartbeat >= (HEARTBEAT_MAX + 20u)) {
         gx9_try_warm_resurrect(2u);
+    }
+    /* Zero-flicker pure-black LUT conversion screen: runs BEFORE g_ui_draw_lock so eglSwapBuffers
+     * NEVER leaks an unpainted stock Live View back buffer while g_band_buf is crunching .cube data! */
+    if (g_cvt_prog.active) {
+        gx9_get_disp_geom(&g_disp_cur);
+        u32 front = (*(const volatile u32 *)GX9_VOU_DISP_GEOM) & ~0xf0000000u;
+        u32 incoming = (front == GX9_OSD0) ? GX9_OSD1 : ((front == GX9_OSD1) ? GX9_OSD0 : 0u);
+        if (incoming != 0u) {
+            gx9_paint_cvt_screen(incoming);
+        } else {
+            gx9_paint_cvt_screen(GX9_OSD0);
+            gx9_paint_cvt_screen(GX9_OSD1);
+        }
+        g_ldr.hud_presents++;
+        return;
     }
     if (g_ui_animating) return;
     if (!g_ldr.open && !g_prefs.custom_hud_on) return;
@@ -1960,6 +2352,13 @@ static void gx9_level_background(int hide)
     u32 irq = irq_lock();
     if (gx9_level_apply((volatile u16 *)GX9_LEVEL_START, hide) > 0)
         gx9_icache_sync_smp(GX9_LEVEL_START, GX9_LEVEL_END-GX9_LEVEL_START);
+#ifdef GX9_EXPERIMENT
+    int use_hist=hide;
+#else
+    int use_hist=0;
+#endif
+    if(gx9_hist_apply((volatile u16*)HIST_START,use_hist)>0)
+        gx9_icache_sync_smp(HIST_START,HIST_END-HIST_START);
     irq_restore(irq);
 }
 
@@ -2000,7 +2399,10 @@ static int gx9_install_hooks(void)
 static void gx9_reset_key_filter_state(void)
 {
     g_strength_hold.direction = 0;
+    g_cal_lr_hold.direction = 0;
     hold_scans         = 0u;
+    disp_hold_scans    = 0u;
+    disp_combo_fired   = 0u;
     wait_release       = 0u;
     wait_release_scans = 0u;
     combo_fired        = 0u;
@@ -2064,13 +2466,20 @@ static int gx9_stream_lut_blob(u32 slot_idx)
         int off = (int)(8u + (u32)g_nlut_rec_idx[slot_idx] * NLUT_REC_SIZE + NLUT_DATA_OFF);
         int rc = fw_fseek(fp, off, 1);
         u32 nr = 0u;
+        lock_scratch();
+        u8 *raw_buf = (u8 *)&g_band_buf[0][0];
         if (rc == 0) {
             g_ldr.heartbeat = 0u;
-            nr = fw_fread(g_nlut_raw_buf, NLUT_DATA_LEN, fp);
+            nr = fw_fread(raw_buf, NLUT_DATA_LEN, fp);
         }
         fw_fclose(fp);
-        if (rc != 0 || nr != NLUT_DATA_LEN) { g_ldr.sd_busy = 1u; return -4; }
-        gx9_cube_pack_hw(g_raw_lut.nodes, g_nlut_raw_buf);
+        if (rc != 0 || nr != NLUT_DATA_LEN) {
+            unlock_scratch();
+            g_ldr.sd_busy = 1u;
+            return -4;
+        }
+        gx9_cube_pack_hw(g_raw_lut.nodes, raw_buf);
+        unlock_scratch();
         g_loaded_slot = slot_idx;
         g_ldr.sd_reads++;
         g_ldr.sd_busy = 0u;
@@ -2253,49 +2662,107 @@ static int gx9_load_nlut_pack(const char *path)
     return 0;
 }
 
-/* Scan / Rescan up to 24 custom .cube files: A:\LUTS\1..16.CUB + A:\CUSTOM1..8.CUB
- * Stored under dedicated virtual category CAT_MYLUT_ID ("我的 LUT" / "My LUTs")! */
+/* Case-insensitive alphabetical sort of My LUTs by display name, remapping all slot refs! */
+static void gx9_swap_cube_entries(u32 a, u32 b)
+{
+    if (a == b) return;
+    u32 sa = g_pack_lut_count + a, sb = g_pack_lut_count + b;
+    for (u32 j = 0u; j < GX9_PATH_SIZE; j++) {
+        char t = g_cube_paths[a][j]; g_cube_paths[a][j] = g_cube_paths[b][j]; g_cube_paths[b][j] = t;
+    }
+    u8 ts = g_cube_sizes[a]; g_cube_sizes[a] = g_cube_sizes[b]; g_cube_sizes[b] = ts;
+    gx9_lut_meta_t tm = g_lut_meta[sa]; g_lut_meta[sa] = g_lut_meta[sb]; g_lut_meta[sb] = tm;
+    if (g_ldr.active_slot == sa) g_ldr.active_slot = sb;
+    else if (g_ldr.active_slot == sb) g_ldr.active_slot = sa;
+    if (g_browse_slot == sa) g_browse_slot = sb;
+    else if (g_browse_slot == sb) g_browse_slot = sa;
+    if (g_loaded_slot == sa) g_loaded_slot = sb;
+    else if (g_loaded_slot == sb) g_loaded_slot = sa;
+    for (u32 k = 0u; k < g_ldr.fav_count && k < MAX_FAVS; k++) {
+        if (g_favs[k] == (u16)sa) g_favs[k] = (u16)sb;
+        else if (g_favs[k] == (u16)sb) g_favs[k] = (u16)sa;
+    }
+}
+
+static void gx9_sort_custom_cubes_by_name(void)
+{
+    u32 n = g_ldr.cube_count;
+    if (n > MAX_SD_CUBES) n = MAX_SD_CUBES;
+    for (u32 i = 1u; i < n; i++) {
+        for (u32 k = i; k > 0u; k--) {
+            const char *na = g_lut_meta[g_pack_lut_count + k - 1u].name;
+            const char *nb = g_lut_meta[g_pack_lut_count + k].name;
+            if (path_order(na, nb) > 0) gx9_swap_cube_entries(k - 1u, k);
+            else break;
+        }
+    }
+}
+
+static void gx9_fill_default_cube_name(u32 ci, char *out_name, u8 *out_size)
+{
+    const char *p = g_cube_paths[ci];
+    int csz = 0;
+    char title[28];
+    int has_title = gx9_cube_peek_info(p, title, 27u, &csz);
+    if (out_size) *out_size = (u8)((csz >= 2 && csz <= 65) ? csz : 0);
+    if (p[0] == 'A' && p[1] == ':' && p[2] == '\\' && p[3] == 'L') {
+        u32 n = 0u, dot = 0u;
+        while (p[8u + n]) { if (p[8u + n] == '.') dot = n; n++; }
+        if (dot > 26u) { dot = 26u; while (dot && ((u8)p[8u + dot] & 192u) == 128u) dot--; }
+        for (u32 j = 0u; j < dot; j++) out_name[j] = p[8u + j];
+        out_name[dot] = '\0';
+        if ((dot < 3u || (dot > 4u && p[8u + dot - 4u] == '.')) && has_title) {
+            for (u32 j = 0u; j < 27u; j++) { out_name[j] = title[j]; if (!title[j]) break; }
+        }
+    } else if (has_title) {
+        for (u32 j = 0u; j < 27u; j++) { out_name[j] = title[j]; if (!title[j]) break; }
+    } else {
+        const char *fb = "CUSTOM CUBE";
+        u32 j = 0u; while (fb[j]) { out_name[j] = fb[j]; j++; } out_name[j] = '\0';
+    }
+}
+
+/* Collect filenames under lock, then open files only after find_end. */
 static u32 gx9_scan_custom_cubes(void)
 {
-    if (!gx9_nova_fs_ok()) return 0u;
-
-    /* Reset trailing custom LUT slots so rescan is 100% idempotent */
-    g_ldr.lut_count  = g_pack_lut_count;
-    g_ldr.cube_count = 0u;
-    if (g_ldr.lut_count >= MAX_LUTS) return 0u;
-
-    u32 found = 0u;
-
-    /* Pass 0: A:\LUTS\1.CUB .. A:\LUTS\16.CUB */
-    for (u32 ci = 1u; ci <= 16u && found < MAX_SD_CUBES && g_ldr.lut_count < MAX_LUTS; ci++) {
-        char p[24];
-        const char *pre = "A:\\LUTS\\";
-        u32 k = 0u;
-        while (pre[k]) { p[k] = pre[k]; k++; }
-        if (ci >= 10u) { p[k++] = (char)('0' + (ci / 10u)); p[k++] = (char)('0' + (ci % 10u)); }
-        else           { p[k++] = (char)('0' + ci); }
-        p[k++] = '.'; p[k++] = 'C'; p[k++] = 'U'; p[k++] = 'B'; p[k] = '\0';
-
-        g_ldr.heartbeat = 0u;
-        void *cfp = fw_fopen(p, "r");
-        if (!cfp) continue;
-        fw_fclose(cfp);
-
-        for (u32 j = 0u; j <= k; j++) g_cube_paths[found][j] = p[j];
-        gx9_lut_meta_t *m = &g_lut_meta[g_ldr.lut_count];
-        m->cat_id = CAT_MYLUT_ID;
-        m->flags  = 1u; /* custom .cube */
-        if (!gx9_cube_peek_title(p, m->name, 26u)) {
-            const char *fb = "MY LUT ";
-            u32 t = 0u; while (fb[t]) { m->name[t] = fb[t]; t++; }
-            if (ci >= 10u) { m->name[t++] = (char)('0' + (ci / 10u)); m->name[t++] = (char)('0' + (ci % 10u)); }
-            else           { m->name[t++] = (char)('0' + ci); }
-            m->name[t] = '\0';
+    if(!gx9_nova_fs_ok())return 0;
+    g_ldr.heartbeat=0;
+    g_ui.native_count=gx9_read_directory();
+    gx9_index_read();
+    gx9_cube_progress();
+    /* Preserve numbered imports and double extensions produced by Finder. */
+    for(u32 j=1;j<=16 && catalog_count<MAX_SD_CUBES;j++){
+        char name[20], *p=name;
+        if(j>=10)*p++='1';
+        *p++='0'+j%10;
+        const char *ext=".CUB.cube";
+        while(*ext)*p++=*ext++;
+        *p=0;
+        gx9_probe_numbered(name,(u32)(p-name));
+        p-=5;*p=0;
+        gx9_probe_numbered(name,(u32)(p-name));
+        gx9_cube_progress();
+    }
+    gx9_sort_catalog();
+    u32 found=0;
+    g_ldr.lut_count=g_pack_lut_count;
+    g_ldr.cube_count=0;
+    if(g_loaded_slot>=g_pack_lut_count)g_loaded_slot=0xffffffffu;
+    for(u32 i=0;i<catalog_count && g_ldr.lut_count<MAX_LUTS;i++){
+        gx9_cube_progress();
+        char *p=g_cube_paths[i];
+        void *f=fw_fopen(p,"r");if(!f)continue;
+        fw_fclose(f);
+        if(i!=found)for(u32 j=0;j<GX9_PATH_SIZE;j++)g_cube_paths[found][j]=p[j];
+        gx9_lut_meta_t *m=&g_lut_meta[g_ldr.lut_count++];
+        m->flags=1;m->cat_id=CAT_MYLUT_ID;
+        gx9_fill_default_cube_name(found, m->name, &g_cube_sizes[found]);
+        const char *rn = lmgr_find_name(lmgr_path_hash(found));
+        if (rn) {
+            u32 j = 0u; while (j < 26u && rn[j]) { m->name[j] = rn[j]; j++; } m->name[j] = '\0';
         }
-        g_ldr.lut_count++;
         found++;
     }
-
     /* Pass 1: A:\CUSTOM1.CUB .. A:\CUSTOM8.CUB */
     for (u32 ci = 1u; ci <= 8u && found < MAX_SD_CUBES && g_ldr.lut_count < MAX_LUTS; ci++) {
         char p[24];
@@ -2312,16 +2779,24 @@ static u32 gx9_scan_custom_cubes(void)
         gx9_lut_meta_t *m = &g_lut_meta[g_ldr.lut_count];
         m->cat_id = CAT_MYLUT_ID;
         m->flags  = 1u;
-        if (!gx9_cube_peek_title(p, m->name, 26u)) {
+        int csz = 0;
+        if (!gx9_cube_peek_info(p, m->name, 26u, &csz)) {
             const char *fb = "CUSTOM 1 (CUBE)";
             u32 j = 0u; while (fb[j]) { m->name[j] = fb[j]; j++; } m->name[j] = '\0';
             m->name[7] = (char)('0' + ci);
+        }
+        g_cube_sizes[found] = (u8)((csz >= 2 && csz <= 65) ? csz : 0);
+        const char *rn = lmgr_find_name(lmgr_path_hash(found));
+        if (rn) {
+            u32 j = 0u; while (j < 26u && rn[j]) { m->name[j] = rn[j]; j++; } m->name[j] = '\0';
         }
         g_ldr.lut_count++;
         found++;
     }
 
     g_ldr.cube_count = found;
+    gx9_sort_custom_cubes_by_name();
+    lmgr_rebuild_mask();
     if (g_ldr.active_slot >= g_ldr.lut_count && g_ldr.lut_count > 0u) {
         g_ldr.active_slot = 0u;
     }
@@ -2366,11 +2841,15 @@ static int gx9_load_luts_from_sd(void)
     }
     if (g_ldr.pack_fmt == 0u) gx9_load_nlut_pack(NLUT_PATH_SD);
 
+    lmgr_load();
     gx9_scan_custom_cubes();
     if (g_ldr.lut_count == 0u) return -2;
 
     gx9_stream_lut_blob(0u);
     gx9_load_cfg_path(CFG_PATH_SD);
+    lmgr_rebuild_mask();
+    g_browse_cat  = g_ldr.active_cat;
+    g_browse_slot = g_ldr.active_slot;
     gx9_sync_isp_state();
     gx9_ui_refresh_state();
     gx9_hud_refresh_state();
@@ -2455,6 +2934,7 @@ static inline int gx9_post_any_active(void)
     if (g_ldr.disabled_session) return 0;
     if (g_wm.enabled) return 1;
     if (g_cur_rec.vignette != 0) return 1; /* Vignette works reliably whether or not a film LUT is toggled! */
+    if (g_cur_rec.halation > 0u) return 1; /* Cinema Film Halation glow */
     if (g_ldr.lut_enabled && g_cur_rec.grain_level >= 1u) return 1;
     return 0;
 }
@@ -2707,6 +3187,21 @@ int gx9_grain_blend_hook(u32 *rq)
         if (ay != dy) fw_memcpy(dy, ay, y_bytes);
     }
 
+    /* 0b. Cinema Film Halation (warm crimson-orange highlight bloom BEFORE grain & watermark!) */
+    if (!is_thumb && g_cur_rec.halation > 0u) {
+        if (did_gallery && geom.active) {
+            u32 y0 = (cur_y < geom.pad_t) ? geom.pad_t : cur_y;
+            u32 y1 = (cur_y + h > geom.pad_t + geom.inner_h) ? (geom.pad_t + geom.inner_h) : (cur_y + h);
+            if (y0 < y1) {
+                u8 *sub_y = dy + (y0 - cur_y) * stride + geom.pad_x;
+                u8 *sub_c = dc ? (dc + ((fmt == 0u) ? (y0 - cur_y) : ((y0 - cur_y) >> 1)) * stride + (geom.pad_x & ~1u)) : (u8 *)0;
+                gx9_post_apply_halation_yuv(sub_y, sub_c, fmt, geom.inner_w, y1 - y0, stride, (int)g_cur_rec.halation);
+            }
+        } else {
+            gx9_post_apply_halation_yuv(dy, dc, fmt, w, h, stride, (int)g_cur_rec.halation);
+        }
+    }
+
     /* 1. Organic G9 Film Grain (full-res JPEG only; confined to inner photo if gallery frame active!) */
     u32 lvl = g_ldr.lut_enabled ? (u32)g_cur_rec.grain_level : 0u;
     if (!is_thumb && lvl >= 1u && lvl < GX9_GRAIN_COUNT) {
@@ -2720,11 +3215,7 @@ int gx9_grain_blend_hook(u32 *rq)
                 gx9_grain_apply_band(sub, sub, geom.inner_w, y1 - y0, stride, lvl, cls, seed);
             }
         } else {
-            gx9_grain_apply_band(ay, dy, w, h, stride, lvl, cls, seed);
-            if (w < stride && ay != dy) {
-                u32 pad = stride - w;
-                for (u32 y = 0u; y < h; y++) fw_memcpy(dy + y * stride + w, ay + y * stride + w, pad);
-            }
+            gx9_grain_apply_band(dy, dy, w, h, stride, lvl, cls, seed);
         }
     }
 
@@ -2746,14 +3237,16 @@ int gx9_grain_blend_hook(u32 *rq)
 
     /* 3. Real-Time Camera Direct-Out Watermark (M43 Crest + Hasselblad Font + Adaptive Portrait!) */
     if (g_wm.enabled) {
-        const char *fname = (g_ldr.lut_count > 0u && g_ldr.active_slot < g_ldr.lut_count)
-            ? g_lut_meta[g_ldr.active_slot].name : "STANDARD";
+        const char *fname = (g_ldr.lut_enabled && g_cur_rec.strength && g_ldr.lut_count > 0u && g_ldr.active_slot < g_ldr.lut_count)
+            ? g_lut_meta[g_ldr.active_slot].name : "";
         gx9_live_exif_t shot_ex = g_shot_exif;
         if (!shot_ex.av_ok && !shot_ex.tv_ok && !shot_ex.iso_ok) {
             gx9_sample_live_exif(&shot_ex, (const u8 *)0);
         }
+        gx9_wm_cfg_t shot_wm=g_wm;
+        if(shot_wm.style==WM_STYLE_HASSY_WHITE)shot_wm.pos=g_ui.logo?WM_POS_BL:WM_POS_BR;
         gx9_post_apply_watermark_orient(dy, dc, fmt, w, h, stride, cur_y, trk->full_h,
-                                        &g_wm, did_gallery ? &geom : (const gx9_gallery_geom_t *)0,
+                                        &shot_wm, did_gallery ? &geom : (const gx9_gallery_geom_t *)0,
                                         fname, g_ui.date_str, &shot_ex, orient);
         if (!is_thumb && cur_y == 0u) g_ldr.wm_shots++;
     }
@@ -2776,9 +3269,14 @@ int gx9_grain_blend_hook(u32 *rq)
 static int gx9_apply_lut_slot(u32 slot_idx, u32 keep_fav_cat)
 {
     if (g_ldr.lut_count == 0u || slot_idx >= g_ldr.lut_count) return -1;
+    gx9_recipe_t previous=g_cur_rec;
     if (slot_idx != g_ldr.active_slot) recipe_load_slot(slot_idx);
     int rc = gx9_stream_lut_blob(slot_idx);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        g_cur_rec=previous;
+        set_toast_bi("LUT 加载失败","LUT read failed");
+        return rc;
+    }
     g_ldr.active_slot = slot_idx;
     if (!keep_fav_cat) g_ldr.active_cat = g_lut_meta[slot_idx].cat_id;
     g_ldr.lut_enabled = 1u;
@@ -2788,32 +3286,107 @@ static int gx9_apply_lut_slot(u32 slot_idx, u32 keep_fav_cat)
     return 0;
 }
 
+/* Compute next slot within a given (cat, slot) without applying to ISP (respects enabled SD LUTs!) */
+static u32 gx9_calc_step_slot(u32 cid, u32 cur_slot, int delta)
+{
+    if (g_ldr.lut_count == 0u) return cur_slot;
+    if (cid == CAT_FAV_ID && g_ldr.fav_count > 0u) {
+        int pos = fav_find(cur_slot); if (pos < 0) pos = 0;
+        pos = (pos + delta) % (int)g_ldr.fav_count; if (pos < 0) pos += (int)g_ldr.fav_count;
+        return g_favs[pos];
+    }
+    if (cid == CAT_MYLUT_ID) {
+        u32 en = gx9_enabled_cube_count();
+        if (en == 0u) return cur_slot;
+        int pos = gx9_enabled_cube_pos_of(cur_slot); if (pos < 0) pos = 0;
+        pos = (pos + delta) % (int)en; if (pos < 0) pos += (int)en;
+        u32 s = gx9_enabled_cube_slot_at((u32)pos);
+        return (s < g_ldr.lut_count) ? s : cur_slot;
+    }
+    if (cid >= g_ldr.cat_count && cur_slot < g_ldr.lut_count) cid = g_lut_meta[cur_slot].cat_id;
+    if (cid < g_ldr.cat_count) {
+        const gx9_cat_t *c = &g_cats[cid];
+        if (c->count > 0u) {
+            int pos = (int)cur_slot - (int)c->start_idx;
+            if (pos < 0 || pos >= (int)c->count) pos = 0;
+            pos = (pos + delta) % (int)c->count; if (pos < 0) pos += (int)c->count;
+            return c->start_idx + (u32)pos;
+        }
+    }
+    return cur_slot;
+}
+
 static void gx9_step_film(int delta)
 {
     if (delta == 0 || g_ldr.lut_count == 0u) return;
-    if (g_ldr.active_cat == CAT_FAV_ID && g_ldr.fav_count > 0u) {
-        int pos = fav_find(g_ldr.active_slot); if (pos < 0) pos = 0;
-        pos = (pos + delta) % (int)g_ldr.fav_count; if (pos < 0) pos += (int)g_ldr.fav_count;
-        gx9_apply_lut_slot(g_favs[pos], 1u);
-    } else if (g_ldr.active_cat == CAT_MYLUT_ID && g_ldr.cube_count > 0u) {
-        int pos = (int)g_ldr.active_slot - (int)g_pack_lut_count;
-        if (pos < 0 || pos >= (int)g_ldr.cube_count) pos = 0;
-        pos = (pos + delta) % (int)g_ldr.cube_count; if (pos < 0) pos += (int)g_ldr.cube_count;
-        gx9_apply_lut_slot(g_pack_lut_count + (u32)pos, 1u);
+    u32 nxt = gx9_calc_step_slot(g_ldr.active_cat, g_ldr.active_slot, delta);
+    int keep_cat = (g_ldr.active_cat == CAT_FAV_ID || g_ldr.active_cat == CAT_MYLUT_ID) ? 1 : 0;
+    gx9_apply_lut_slot(nxt, (u32)keep_cat);
+}
+
+/* Home menu browsing: if LUT is currently OFF, switch previewed roll WITHOUT enabling/applying LUT! */
+static void gx9_step_film_home(int delta)
+{
+    if (delta == 0 || g_ldr.lut_count == 0u) return;
+    if (g_ldr.lut_enabled) {
+        gx9_step_film(delta);
+        return;
+    }
+    u32 nxt = gx9_calc_step_slot(g_ldr.active_cat, g_ldr.active_slot, delta);
+    if (nxt < g_ldr.lut_count) {
+        g_ldr.active_slot = nxt;
+        recipe_load_slot(nxt);
+        g_cfg_dirty = 1u;
+        g_cfg_wait_ticks = 0u;
+    }
+}
+
+/* Non-destructive Film Shelf browsing (NEVER applies LUT until user presses SET!) */
+static void gx9_enter_shelf(void)
+{
+    g_browse_cat  = g_ldr.active_cat;
+    g_browse_slot = g_ldr.active_slot;
+    if (g_browse_cat == CAT_MYLUT_ID) {
+        u32 en = gx9_enabled_cube_count();
+        if (en > 0u && gx9_enabled_cube_pos_of(g_browse_slot) < 0) {
+            u32 s = gx9_enabled_cube_slot_at(0u);
+            if (s < g_ldr.lut_count) g_browse_slot = s;
+        }
+    }
+    g_ui.shelf_focus_cat = 0u;
+    g_ui.page = UI_PAGE_SHELF;
+}
+
+static void gx9_browse_step_film(int delta)
+{
+    if (delta == 0 || g_ldr.lut_count == 0u) return;
+    g_browse_slot = gx9_calc_step_slot(g_browse_cat, g_browse_slot, delta);
+}
+
+static void gx9_browse_step_category(int delta)
+{
+    if (delta == 0 || g_ldr.cat_count == 0u) return;
+    int total = (int)g_ldr.cat_count + 2;
+    int cur;
+    if (g_browse_cat == CAT_FAV_ID)        cur = 0;
+    else if (g_browse_cat == CAT_MYLUT_ID) cur = total - 1;
+    else if (g_browse_cat < g_ldr.cat_count) cur = (int)g_browse_cat + 1;
+    else                                   cur = 1;
+
+    int nxt = (cur + delta) % total; if (nxt < 0) nxt += total;
+    if (nxt == 0) {
+        g_browse_cat = CAT_FAV_ID;
+        if (g_ldr.fav_count > 0u) g_browse_slot = g_favs[0];
+    } else if (nxt == total - 1) {
+        g_browse_cat = CAT_MYLUT_ID;
+        if (gx9_enabled_cube_count() > 0u) {
+            u32 s = gx9_enabled_cube_slot_at(0u);
+            if (s < g_ldr.lut_count) g_browse_slot = s;
+        }
     } else {
-        u32 cid = g_ldr.active_cat;
-        if (cid >= g_ldr.cat_count && g_ldr.active_slot < g_ldr.lut_count) {
-            cid = g_lut_meta[g_ldr.active_slot].cat_id;
-        }
-        if (cid < g_ldr.cat_count) {
-            const gx9_cat_t *c = &g_cats[cid];
-            if (c->count > 0u) {
-                int pos = (int)g_ldr.active_slot - (int)c->start_idx;
-                if (pos < 0 || pos >= (int)c->count) pos = 0;
-                pos = (pos + delta) % (int)c->count; if (pos < 0) pos += (int)c->count;
-                gx9_apply_lut_slot(c->start_idx + (u32)pos, 0u);
-            }
-        }
+        u32 nc = (u32)(nxt - 1);
+        g_browse_cat = nc;
+        g_browse_slot = g_cats[nc].start_idx;
     }
 }
 
@@ -2834,7 +3407,10 @@ static void gx9_step_category(int delta)
         if (g_ldr.fav_count > 0u) gx9_apply_lut_slot(g_favs[0], 1u);
     } else if (nxt == total - 1) {
         g_ldr.active_cat = CAT_MYLUT_ID;
-        if (g_ldr.cube_count > 0u) gx9_apply_lut_slot(g_pack_lut_count, 1u);
+        if (gx9_enabled_cube_count() > 0u) {
+            u32 s = gx9_enabled_cube_slot_at(0u);
+            if (s < g_ldr.lut_count) gx9_apply_lut_slot(s, 1u);
+        }
     } else {
         u32 nc = (u32)(nxt - 1);
         g_ldr.active_cat = nc;
@@ -2854,6 +3430,7 @@ static void gx9_mark_recipe_edited(void)
 static void gx9_close_menu_cleanly(void)
 {
     g_strength_hold.direction = 0;
+    g_cal_lr_hold.direction = 0;
     g_ldr.open = 0u;
     g_ui.peek  = 0u;
     g_hud_native_modal = g_hud_qmenu_req = 0u;
@@ -2868,6 +3445,154 @@ static void gx9_close_menu_cleanly(void)
 static u32 g_touch_drag_slider;
 static u32 g_touch_drag_param;
 
+/* ---- Custom LUT Rename Keyboard (Fn1 on My LUTs) + Batch 33->17/9-pt Speed Converter ---- */
+static void rename_open(u32 cube_idx)
+{
+    if (cube_idx >= g_ldr.cube_count || cube_idx >= MAX_SD_CUBES) return;
+    u32 slot = g_pack_lut_count + cube_idx;
+    if (slot >= g_ldr.lut_count) return;
+    gx9_rename_t *rn = &g_ui.rename;
+    rn->cube_idx = (u8)cube_idx;
+    rn->key      = 0u;
+    rn->orig     = g_lut_meta[slot].name;
+    u32 j = 0u;
+    const char *src = g_lut_meta[slot].name;
+    while (j < RENAME_MAX && src[j]) {
+        char c = src[j];
+        if ((u8)c >= 0x20u && (u8)c <= 0x7eu) rn->edit[j] = c;
+        else rn->edit[j] = ' ';
+        j++;
+    }
+    rn->edit[j] = '\0';
+    g_ui.page = UI_PAGE_RENAME;
+}
+
+static void rename_event(int ud, int lr, int set, int back, int afae, int touch)
+{
+    gx9_rename_t *rn = &g_ui.rename;
+    if (back) {
+        g_ui.page = UI_PAGE_SHELF;
+        return;
+    }
+    if (afae) {
+        rn->edit[0] = '\0';
+        return;
+    }
+    int key = (int)rn->key + ud * 10 + lr;
+    rn->key = (u8)(touch >= 0 ? touch : (key % 40 + 40) % 40);
+    if (!set && touch < 0) return;
+    u32 n = 0u;
+    while (n < RENAME_MAX && rn->edit[n]) n++;
+    if (rn->key == 39u) {
+        /* Trim leading/trailing spaces */
+        u32 st_i = 0u;
+        while (st_i < n && rn->edit[st_i] == ' ') st_i++;
+        while (n > st_i && rn->edit[n - 1u] == ' ') n--;
+        char clean[22];
+        u32 cl = 0u;
+        for (u32 k = st_i; k < n && cl < RENAME_MAX; k++) clean[cl++] = rn->edit[k];
+        clean[cl] = '\0';
+        u32 ci = rn->cube_idx;
+        if (ci < g_ldr.cube_count && (g_pack_lut_count + ci) < g_ldr.lut_count) {
+            u32 slot = g_pack_lut_count + ci;
+            u32 h = lmgr_path_hash(ci);
+            lmgr_set_name(h, clean);
+            if (cl > 0u) {
+                for (u32 k = 0u; k <= cl; k++) g_lut_meta[slot].name[k] = clean[k];
+            } else {
+                gx9_fill_default_cube_name(ci, g_lut_meta[slot].name, (u8 *)0);
+            }
+            gx9_sort_custom_cubes_by_name();
+            lmgr_rebuild_mask();
+            set_toast_bi(cl ? "✓ 已重命名" : "✓ 已恢复原名", cl ? "✓ Renamed" : "✓ Name Reset");
+        }
+        g_ui.page = UI_PAGE_SHELF;
+    } else if (rn->key == 38u) {
+        if (n > 0u) rn->edit[n - 1u] = '\0';
+    } else if (rn->key < 38u && n < RENAME_MAX) {
+        rn->edit[n] = RENAME_KEYS[rn->key];
+        rn->edit[n + 1u] = '\0';
+    }
+}
+
+static void lmgr_convert_all(void)
+{
+    if (!gx9_nova_fs_ok()) { set_toast_bi("SD 卡忙", "SD Busy"); return; }
+    if (gx9_st_card_protected()) { set_toast_bi("SD 卡已锁定", "SD Locked"); return; }
+    int tgt = (g_lmgr_target_n == 9u) ? 9 : 17;
+    u32 todo = 0u;
+    for (u32 i = 0u; i < g_ldr.cube_count && i < MAX_SD_CUBES; i++) {
+        if (g_cube_sizes[i] == 0u || g_cube_sizes[i] > (u8)tgt) todo++;
+    }
+    if (todo == 0u) {
+        set_toast_bi("全部已为极快 LUT", "All LUTs Fast");
+        return;
+    }
+    u32 converted = 0u, failed = 0u, idx_cur = 0u;
+
+    /* Immediately switch BOTH OSD buffers to pure solid black + centered progress bar (0% flicker!) */
+    g_cvt_prog.tgt_n   = (u8)tgt;
+    g_cvt_prog.cur_idx = 1u;
+    g_cvt_prog.total   = (u16)todo;
+    g_cvt_prog.pct     = 0u;
+    g_cvt_prog.active  = 1u;
+    __asm__ volatile("dmb sy" ::: "memory");
+    gx9_paint_cvt_screen(GX9_OSD0);
+    gx9_paint_cvt_screen(GX9_OSD1);
+
+    for (u32 i = 0u; i < g_ldr.cube_count && i < MAX_SD_CUBES; i++) {
+        if (g_cube_sizes[i] > 0u && g_cube_sizes[i] <= (u8)tgt) continue;
+        idx_cur++;
+        g_cvt_prog.cur_idx = (u16)idx_cur;
+        g_cvt_prog.pct = (u16)(((idx_cur - 1u) * 1000u) / todo);
+
+        int orig_n = 0;
+        g_ldr.sd_busy = 1u;
+        lock_scratch();
+        gx9_cube_set_work_buf(&g_band_buf[0][0]);
+        int rc = gx9_cube_resample_file(g_cube_paths[i], tgt, &orig_n);
+        unlock_scratch();
+        g_ldr.sd_busy = 0u;
+        if (rc == GX9_CUBE_OK) {
+            g_cube_sizes[i] = (u8)tgt;
+            converted++;
+            if (g_loaded_slot == g_pack_lut_count + i) g_loaded_slot = 0xffffffffu;
+        } else if (rc == GX9_CUBE_SKIP && orig_n >= 2 && orig_n <= 65) {
+            g_cube_sizes[i] = (u8)orig_n;
+        } else if (rc < 0) {
+            failed++;
+        }
+        g_cvt_prog.pct = (u16)((idx_cur * 1000u) / todo);
+    }
+
+    /* Show crisp 100% completion bar briefly before seamlessly returning to LUT Manager */
+    g_cvt_prog.pct = 1000u;
+    gx9_paint_cvt_screen(GX9_OSD0);
+    gx9_paint_cvt_screen(GX9_OSD1);
+    dly_tsk(140u);
+    g_cvt_prog.active = 0u;
+    __asm__ volatile("dmb sy" ::: "memory");
+    g_sent_valid = 0u;
+    g_ui_force_repaint = 1u;
+    g_ldr.q_head = g_ldr.q_tail;
+
+    if (converted > 0u) {
+        char done_s[40]; char *dp = done_s;
+        const char *p1 = (g_prefs.lang == UI_LANG_EN) ? "Converted " : "✓ 已转换 ";
+        while (*p1) *dp++ = *p1++;
+        if (converted >= 10u) *dp++ = (char)('0' + (converted / 10u) % 10u);
+        *dp++ = (char)('0' + (converted % 10u));
+        const char *p2 = (g_prefs.lang == UI_LANG_EN) ? " LUTs" : " 个 LUT";
+        while (*p2) *dp++ = *p2++;
+        *dp = '\0';
+        set_toast(done_s);
+    } else if (failed > 0u) {
+        set_toast_bi("转换失败", "Convert Failed");
+    } else {
+        set_toast_bi("全部已为极快 LUT", "Already Fast");
+    }
+}
+
 static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_clear_out)
 {
     if (!g_ldr.open || !g_prefs.touch_on) return 0;
@@ -2877,18 +3602,111 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
     if (!gx9_ui_hit_test(&g_ui, tx, ty, &hit)) return 0;
 
     /* Continuous drag only updates sliders */
-    if (st == 3 && hit.kind != UI_HIT_SLIDER) return 0;
+    if (st == 3 && hit.kind != UI_HIT_SLIDER && !(g_ui.page == UI_PAGE_CAL && hit.kind == UI_HIT_ROW && hit.param >= 100u)) return 0;
 
+    if (g_ui.page == UI_PAGE_RENAME) {
+        if (hit.kind != UI_HIT_ROW && hit.kind != UI_HIT_BACK) return 0;
+        rename_event(0, 0, 0, hit.kind == UI_HIT_BACK, 0, (int)hit.param);
+        *dirty_out = DIRTY_FULL; return 1;
+    }
+    if (g_ui.page == UI_PAGE_SHELF && hit.kind == UI_HIT_ROW && hit.param == 99u) {
+        if (g_browse_cat == CAT_MYLUT_ID && g_ui.shelf_tile_count > 0u && g_browse_slot >= g_pack_lut_count) {
+            rename_open(g_browse_slot - g_pack_lut_count);
+            *dirty_out = DIRTY_FULL; return 1;
+        }
+        return 0;
+    }
+    if (g_ui.page == UI_PAGE_LUT_MGR) {
+        if (hit.kind == UI_HIT_BACK) { g_ui.page = UI_PAGE_TOOLS; *dirty_out = DIRTY_FULL; return 1; }
+        if (hit.kind == UI_HIT_ROW) {
+            if (hit.param == 100u) {
+                u32 n = gx9_scan_custom_cubes();
+                if (n > 0u) set_toast_bi("✓ 扫描完成", "✓ Scan Done");
+                else set_toast_bi("未发现 LUTS/*.cube", "No .cube in LUTS");
+            } else if (hit.param == 101u) {
+                lmgr_toggle_all();
+            } else if (hit.param == 102u) {
+                lmgr_convert_all();
+            } else if (hit.param == 103u) {
+                g_lmgr_target_n = (g_lmgr_target_n == 9u) ? 17u : 9u;
+            } else if (hit.param < g_ldr.cube_count) {
+                g_ui.lmgr_row = hit.param;
+                lmgr_toggle_idx(hit.param);
+            } else return 0;
+            *dirty_out = DIRTY_FULL;
+            return 1;
+        }
+        return 0;
+    }
+    if (g_ui.page == UI_PAGE_CAL) {
+        gx9_cal_t *c=&g_ui.cal;
+        if(hit.kind==UI_HIT_BACK)g_ui.page=UI_PAGE_TOOLS;
+        else if(hit.kind==UI_HIT_ROW && hit.param>=100u && hit.param<=109u){
+            c->scroll=(u8)(hit.param-100u);
+            if(c->row<c->scroll)c->row=c->scroll;
+            else if(c->row>=c->scroll+6u)c->row=c->scroll+5u;
+        }else if(hit.kind==UI_HIT_ROW && hit.param<24u){
+            if(!c->zoom)c->patch=(u8)hit.param;
+            c->zoom^=1u;
+        }else if(hit.kind==UI_HIT_SLIDER && hit.param<CAL_ITEM_COUNT){
+            c->row=(u8)hit.param;c->original=0;
+            if(c->row<c->scroll)c->scroll=c->row;
+            else if(c->row>=c->scroll+6u)c->scroll=c->row-5u;
+            c->v[c->row]=(signed char)((hit.val_pct*(2*CAL_LIM)+50)/100-CAL_LIM);
+            if(!lcd_control(c,0))set_toast_bi("LCD 未开启","LCD unavailable");
+        }else return 0;
+        *dirty_out=DIRTY_FULL;return 1;
+    }
     if (hit.kind == UI_HIT_BACK) {
-        if (g_ui.page == UI_PAGE_WATERMARK) g_ui.page = UI_PAGE_INTERFACE;
+        if (g_ui.page == UI_PAGE_WATERMARK) g_ui.page = UI_PAGE_PERSONAL;
         else if (g_ui.page == UI_PAGE_HSL)  g_ui.page = UI_PAGE_ADJUST;
-        else                                g_ui.page = UI_PAGE_HOME;
+        else if (g_ui.page == UI_PAGE_FINETUNE && g_ft_from_peek) {
+            g_ft_from_peek = 0u;
+            g_ui.peek = 1u;
+            *force_clear_out = 1;
+            *dirty_out = DIRTY_FULL;
+            return 1;
+        } else {
+            g_ft_from_peek = 0u;
+            g_ui.page = UI_PAGE_HOME;
+        }
         if (g_ui.peek) { g_ui.peek = 0u; *force_clear_out = 1; }
         *dirty_out = DIRTY_FULL;
         return 1;
     }
     if (hit.kind == UI_HIT_PEEK) {
+        if (g_ui.peek && g_peek_from_lv) {
+            gx9_close_menu_cleanly();
+            return 1;
+        }
         g_ui.peek ^= 1u; *force_clear_out = 1; *dirty_out = DIRTY_FULL;
+        return 1;
+    }
+    if (hit.kind == UI_HIT_PEEK_CAT) {
+        gx9_step_category(+1);
+        *dirty_out = DIRTY_PEEK_BAR;
+        return 1;
+    }
+    if (hit.kind == UI_HIT_PEEK_ITEM && hit.param < g_ui.peek_count) {
+        u32 t_slot = g_ui.peek_slots[hit.param];
+        if (hit.param == g_ui.peek_sel_vis && t_slot == g_ldr.active_slot) {
+            g_ui.peek = 0u;
+            g_ui.page = UI_PAGE_FINETUNE;
+            g_ft_from_peek = 1u;
+            *force_clear_out = 1;
+            *dirty_out = DIRTY_FULL;
+        } else {
+            gx9_apply_lut_slot(t_slot, (g_ldr.active_cat == CAT_FAV_ID || g_ldr.active_cat == CAT_MYLUT_ID) ? 1u : 0u);
+            *dirty_out = DIRTY_PEEK_BAR;
+        }
+        return 1;
+    }
+    if (hit.kind == UI_HIT_PEEK_FT) {
+        g_ui.peek = 0u;
+        g_ui.page = UI_PAGE_FINETUNE;
+        g_ft_from_peek = 1u;
+        *force_clear_out = 1;
+        *dirty_out = DIRTY_FULL;
         return 1;
     }
     if (hit.kind == UI_HIT_TOGGLE_LUT) {
@@ -2898,10 +3716,11 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
         return 1;
     }
     if (hit.kind == UI_HIT_FILM_PREV || hit.kind == UI_HIT_FILM_NEXT) {
-        gx9_step_film((hit.kind == UI_HIT_FILM_NEXT) ? +1 : -1);
         if (g_ui.peek) {
+            gx9_step_film((hit.kind == UI_HIT_FILM_NEXT) ? +1 : -1);
             *dirty_out = DIRTY_PEEK_BAR;
         } else {
+            gx9_step_film_home((hit.kind == UI_HIT_FILM_NEXT) ? +1 : -1);
             *dirty_out = DIRTY_FULL;
         }
         return 1;
@@ -2910,68 +3729,89 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
         fav_toggle(g_ldr.active_slot); *dirty_out = DIRTY_FULL; return 1;
     }
     if (hit.kind == UI_HIT_OPEN_PAGE) {
-        g_ui.page = hit.param; g_ui.peek = 0u; *dirty_out = DIRTY_FULL; return 1;
+        if (hit.param == UI_PAGE_SHELF) {
+            gx9_enter_shelf();
+        } else {
+            if (hit.param == UI_PAGE_FINETUNE) g_ft_from_peek = 0u;
+            g_ui.page = hit.param;
+        }
+        g_ui.peek = 0u; *dirty_out = DIRTY_FULL; return 1;
     }
 
     if (hit.kind == UI_HIT_SHELF_TAB && hit.param < g_ui.tab_count) {
         u32 tid = g_ui.tab_ids[hit.param];
         if (tid == CAT_FAV_ID) {
-            g_ldr.active_cat = CAT_FAV_ID;
-            if (g_ldr.fav_count > 0u) { gx9_apply_lut_slot(g_favs[0], 1u); g_ui.shelf_focus_cat = 0u; }
+            g_browse_cat = CAT_FAV_ID;
+            if (g_ldr.fav_count > 0u) { g_browse_slot = g_favs[0]; g_ui.shelf_focus_cat = 0u; }
             else g_ui.shelf_focus_cat = 1u;
         } else if (tid == CAT_MYLUT_ID) {
-            g_ldr.active_cat = CAT_MYLUT_ID;
-            if (g_ldr.cube_count > 0u) { gx9_apply_lut_slot(g_pack_lut_count, 1u); g_ui.shelf_focus_cat = 0u; }
-            else g_ui.shelf_focus_cat = 1u;
+            g_browse_cat = CAT_MYLUT_ID;
+            if (gx9_enabled_cube_count() > 0u) {
+                u32 s = gx9_enabled_cube_slot_at(0u);
+                if (s < g_ldr.lut_count) g_browse_slot = s;
+                g_ui.shelf_focus_cat = 0u;
+            } else g_ui.shelf_focus_cat = 1u;
         } else if (tid < g_ldr.cat_count) {
-            g_ldr.active_cat = tid;
+            g_browse_cat = tid;
+            g_browse_slot = g_cats[tid].start_idx;
             g_ui.shelf_focus_cat = 0u;
-            gx9_apply_lut_slot(g_cats[tid].start_idx, 0u);
         }
         *dirty_out = DIRTY_FULL; return 1;
     }
     if (hit.kind == UI_HIT_SHELF_TILE) {
         if (hit.param == 0xffu) {
-            u32 n = gx9_scan_custom_cubes();
-            if (n > 0u) {
-                g_ldr.active_cat = CAT_MYLUT_ID;
-                g_ui.shelf_focus_cat = 0u;
-                gx9_apply_lut_slot(g_pack_lut_count, 1u);
-                set_toast_bi("✓ 已导入自定义 LUT", "✓ Custom LUTs Loaded");
+            if (g_ldr.cube_count > 0u && gx9_enabled_cube_count() == 0u) {
+                g_ui.page = UI_PAGE_LUT_MGR;
             } else {
-                set_toast_bi("未发现 .CUB (LUTS\\1.CUB)", "No .CUB in LUTS\\1.CUB");
+                u32 n = gx9_scan_custom_cubes();
+                if (n > 0u) {
+                    g_browse_cat = CAT_MYLUT_ID;
+                    if (gx9_enabled_cube_count() > 0u) {
+                        u32 s = gx9_enabled_cube_slot_at(0u);
+                        if (s < g_ldr.lut_count) g_browse_slot = s;
+                        g_ui.shelf_focus_cat = 0u;
+                    }
+                    set_toast_bi("✓ 已扫描自定义 LUT", "✓ Custom LUTs Scanned");
+                } else {
+                    set_toast_bi("未发现 LUTS/*.cube", "No .cube in LUTS");
+                }
             }
             *dirty_out = DIRTY_FULL; return 1;
         }
         if (hit.param < g_ui.shelf_tile_count) {
             u32 t_slot = g_ui.shelf_tiles[hit.param].slot;
             g_ui.shelf_focus_cat = 0u;
-            int already_sel = (hit.param == g_ui.shelf_sel_in_page && t_slot == g_ldr.active_slot);
-            gx9_apply_lut_slot(t_slot, (g_ldr.active_cat == CAT_FAV_ID || g_ldr.active_cat == CAT_MYLUT_ID) ? 1u : 0u);
-            if (already_sel) g_ui.page = UI_PAGE_HOME; /* Second tap on active film confirms & returns Home! */
+            int already_sel = (hit.param == g_ui.shelf_sel_in_page && t_slot == g_browse_slot);
+            g_browse_slot = t_slot;
+            if (already_sel) {
+                gx9_apply_lut_slot(t_slot, (g_browse_cat == CAT_FAV_ID || g_browse_cat == CAT_MYLUT_ID) ? 1u : 0u);
+                g_ldr.active_cat = g_browse_cat;
+                g_ui.page = UI_PAGE_HOME;
+            }
             *dirty_out = DIRTY_FULL; return 1;
         }
     }
     if (hit.kind == UI_HIT_SHELF_PAGE) {
-        gx9_step_film(hit.param ? (int)SHELF_PER_PAGE : -(int)SHELF_PER_PAGE);
+        gx9_browse_step_film(hit.param ? (int)SHELF_PER_PAGE : -(int)SHELF_PER_PAGE);
         *dirty_out = DIRTY_FULL; return 1;
     }
 
     if (hit.kind == UI_HIT_SLIDER) {
         g_touch_drag_slider = 1u; g_touch_drag_param = hit.param;
         int pct = hit.val_pct;
-        if (g_ui.page == UI_PAGE_HOME) {
-            g_ui.home_focus = HOME_FOCUS_STRENGTH;
-            g_cur_rec.strength = (u8)(((pct + 2) / 5) * 5);
-            gx9_mark_recipe_edited();
-            *dirty_out = DIRTY_HOME_STR;
-        } else if (g_ui.page == UI_PAGE_FINETUNE) {
+        if (g_ui.page == UI_PAGE_FINETUNE) {
             g_ui.ft_row = hit.param;
-            int v = clamp_i(((pct * 18 + 50) / 100) - 9, -9, 9);
-            if      (hit.param == 0u) g_cur_rec.ft_contrast   = (i8)v;
-            else if (hit.param == 1u) g_cur_rec.ft_saturation = (i8)v;
-            else if (hit.param == 2u) g_cur_rec.warmth        = (i8)v;
-            else if (hit.param == 3u) g_cur_rec.tint          = (i8)v;
+            if (hit.param == 0u) {
+                g_cur_rec.strength = (u8)(((pct + 2) / 5) * 5);
+            } else if (hit.param == 1u) {
+                g_cur_rec.ft_contrast = (i8)clamp_i(((pct * 18 + 50) / 100) - 9, -9, 9);
+            } else if (hit.param == 2u) {
+                g_cur_rec.ft_saturation = (i8)clamp_i(((pct * 18 + 50) / 100) - 9, -9, 9);
+            } else if (hit.param == 3u) {
+                g_cur_rec.grain_level = (u8)clamp_i((pct * ((int)GX9_GRAIN_COUNT - 1) + 50) / 100, 0, (int)GX9_GRAIN_COUNT - 1);
+            } else if (hit.param == 4u) {
+                g_cur_rec.halation = (u8)clamp_i((pct * 9 + 50) / 100, 0, 9);
+            }
             gx9_mark_recipe_edited();
             *dirty_out = DIRTY_FT_EDIT;
         } else if (g_ui.page == UI_PAGE_ADJUST) {
@@ -3007,12 +3847,12 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
 
     if (hit.kind == UI_HIT_FT_BTN) {
         if (hit.param == 0u) {
-            g_ui.ft_row = 5u;
+            g_ui.ft_row = 6u;
             recipe_save_slot(g_ldr.active_slot);
             if (gx9_save_cfg_path(CFG_PATH_SD) == 0) set_toast_bi("✓ 微调已保存", "✓ Saved");
             else set_toast_bi("保存失败 (SD忙)", "Save Failed (SD Busy)");
         } else {
-            g_ui.ft_row = 6u;
+            g_ui.ft_row = 7u;
             gx9_recipe_reset_finetune(&g_cur_rec);
             gx9_mark_recipe_edited();
             set_toast_bi("已重置微调", "Fine-Tune Reset");
@@ -3033,8 +3873,8 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
     }
 
     if (hit.kind == UI_HIT_ROW) {
-        if (g_ui.page == UI_PAGE_FINETUNE && hit.param == 4u) {
-            g_ui.ft_row = 4u; g_cur_rec.film_wb_off ^= 1u; gx9_mark_recipe_edited();
+        if (g_ui.page == UI_PAGE_FINETUNE && hit.param == 5u) {
+            g_ui.ft_row = 5u; g_cur_rec.film_wb_off ^= 1u; gx9_mark_recipe_edited();
             *dirty_out = DIRTY_FT_EDIT; return 1;
         }
         if (g_ui.page == UI_PAGE_ADJUST) {
@@ -3048,18 +3888,23 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
         }
         if (g_ui.page == UI_PAGE_INTERFACE) {
             g_ui.iface_row = hit.param;
-            if (g_ui.iface_row < g_ui.iface_scroll) g_ui.iface_scroll = g_ui.iface_row;
-            if (g_ui.iface_row >= g_ui.iface_scroll + 7u) g_ui.iface_scroll = g_ui.iface_row - 6u;
             switch (hit.param) {
                 case 0u: g_prefs.lang     = (u8)((g_prefs.lang     + 1u) % UI_LANG_COUNT); break;
-                case 1u: g_prefs.theme    = (u8)((g_prefs.theme    + 1u) % UI_THEME_COUNT); break;
-                case 2u: g_prefs.ui_scale = (u8)((g_prefs.ui_scale + 1u) % UI_SCALE_COUNT); break;
-                case 3u: g_prefs.nav_mode = (u8)((g_prefs.nav_mode + 1u) % UI_NAV_COUNT); break;
-                case 4u: g_prefs.lv_badge_on   ^= 1u; break;
-                case 5u: g_prefs.custom_hud_on ^= 1u; break;
-                case 6u: g_prefs.anim_on       ^= 1u; break;
-                case 7u: g_wm.enabled        ^= 1u; break;
-                case 8u: g_ui.page = UI_PAGE_WATERMARK; break;
+                case 1u: g_prefs.ui_scale = (u8)((g_prefs.ui_scale + 1u) % UI_SCALE_COUNT); break;
+                case 2u: g_prefs.nav_mode = (u8)((g_prefs.nav_mode + 1u) % UI_NAV_COUNT); break;
+                case 3u: g_prefs.lv_badge_on   ^= 1u; break;
+                case 4u: g_prefs.custom_hud_on ^= 1u; break;
+                case 5u: g_prefs.anim_on       ^= 1u; break;
+            }
+            g_cfg_dirty = 1u; g_cfg_wait_ticks = 0u;
+            *dirty_out = DIRTY_FULL; return 1;
+        }
+        if (g_ui.page == UI_PAGE_PERSONAL) {
+            g_ui.personal_row = hit.param;
+            switch (hit.param) {
+                case 0u: g_prefs.theme = (u8)((g_prefs.theme + 1u) % UI_THEME_COUNT); break;
+                case 1u: g_wm.enabled ^= 1u; break;
+                case 2u: g_ui.page = UI_PAGE_WATERMARK; break;
             }
             g_cfg_dirty = 1u; g_cfg_wait_ticks = 0u;
             *dirty_out = DIRTY_FULL; return 1;
@@ -3072,7 +3917,10 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
             else {
                 g_wm.enabled = 1u;
                 if (hit.param == 1u) g_wm.style   = (u8)((g_wm.style   + 1u) % WM_STYLE_COUNT);
-                if (hit.param == 2u) g_wm.pos     = (u8)((g_wm.pos     + 1u) % WM_POS_COUNT);
+                if (hit.param == 2u) {
+                    if(g_wm.style==WM_STYLE_HASSY_WHITE)g_ui.logo^=1;
+                    else g_wm.pos=(g_wm.pos+1u)%WM_POS_COUNT;
+                }
                 if (hit.param == 3u) g_wm.content = (u8)((g_wm.content + 1u) % WM_CONTENT_COUNT);
                 if (hit.param == 4u) g_wm.size    = (u8)((g_wm.size    + 1u) % WM_SIZE_COUNT);
                 if (hit.param == 5u) g_wm.ap_idx  = (u8)((g_wm.ap_idx  + 1u) % WM_AP_COUNT);
@@ -3085,22 +3933,14 @@ static int gx9_handle_touch(int tx, int ty, int st, u32 *dirty_out, int *force_c
         if (g_ui.page == UI_PAGE_TOOLS) {
             g_ui.tools_row = hit.param;
             if (hit.param == 0u) {
-                u32 n = gx9_scan_custom_cubes();
-                if (n > 0u) {
-                    g_ldr.active_cat = CAT_MYLUT_ID;
-                    gx9_apply_lut_slot(g_pack_lut_count, 1u);
-                    set_toast_bi("✓ 已导入自定义 LUT", "✓ Custom LUTs Loaded");
-                    g_ui.page = UI_PAGE_SHELF;
-                    g_ui.shelf_focus_cat = 0u;
-                } else set_toast_bi("未发现 .CUB (LUTS\\1.CUB)", "No .CUB in LUTS\\1.CUB");
+                g_ui.page = UI_PAGE_LUT_MGR;
             } else if (hit.param == 1u) {
-                g_cur_rec.grain_level = (u8)((g_cur_rec.grain_level + 1u) % GX9_GRAIN_COUNT);
-                gx9_mark_recipe_edited();
-            } else if (hit.param == 2u) {
                 g_ldr.assist_mode = (g_ldr.assist_mode + 1u) % ASSIST_COUNT;
                 gx9_build_graded_lut();
-            } else if (hit.param == 3u) {
+            } else if (hit.param == 2u) {
                 g_ui.tools_bak_op = (g_ui.tools_bak_op + 1u) % 3u;
+            } else if (hit.param == 4u) {
+                g_ui.page = UI_PAGE_CAL;
             }
             *dirty_out = DIRTY_FULL; return 1;
         }
@@ -3113,7 +3953,7 @@ static char *hex16(char *p, u16 v);
 static char *hex32(char *p, u32 v);
 static char *diag_puts(char *p, char *end, const char *s);
 
-static u32 s_prev_step_tick;
+
 static u32 s_heal_div;
 static u32 s_prev_scans;
 static u32 s_no_scan_ticks;
@@ -3148,6 +3988,12 @@ static int gx9_ldr_step(void)
     u32 dt = (s_prev_step_tick != 0u) ? (now - s_prev_step_tick) : 0u;
     int tick_wake = (s_prev_step_tick != 0u && (now < s_prev_step_tick || dt > 600u)) ? 1 : 0;
     int scr_wake  = (s_prev_screen != 0 && cur_scr == 0x1001 && (s_prev_screen != 0x1001 || s_prev_cam_mode != 1) && cur_mode == 1) ? 1 : 0;
+    /* Recover hooks on clock discontinuities without dismissing a shelf
+     * still in live view. A real screen change or shutter still closes it. */
+    int keep_shelf=tick_wake && !scr_wake && g_ldr.open && !g_ui.peek &&
+        (g_ui.page==UI_PAGE_SHELF || g_ui.page==UI_PAGE_RENAME || g_ui.page==UI_PAGE_LUT_MGR) &&
+        cur_scr==0x1001 && cur_mode==1 && !gx9_st_recording() &&
+        !(g_ldr.raw_keys & (GX9_K_SHUTTER_HALF|GX9_K_SHUTTER_FULL));
     if (tick_wake || scr_wake) {
         int was_open = (g_ldr.open != 0u);
         gx9_reset_key_filter_state();
@@ -3156,7 +4002,7 @@ static int gx9_ldr_step(void)
         g_ui_draw_lock = 0u;
         g_ui_animating = 0u;
         g_sent_valid   = 0u;
-        if (g_ldr.open) {
+        if (g_ldr.open && !keep_shelf) {
             g_ldr.open = 0u;
             g_ui.peek  = 0u;
         }
@@ -3250,12 +4096,13 @@ static int gx9_ldr_step(void)
     int force_clear = 0;
     int lr = 0, ud = 0, fdial = 0, rdial = 0;
     int btn_set = 0, btn_del = 0, btn_disp = 0, btn_afae = 0, btn_fn1 = 0;
-    int do_open = 0, do_close = 0;
+    int do_open = 0, do_open_peek = 0, do_close = 0;
 
     /* Coalesce queued dial ticks, directional inputs & touch packets for butter-smooth GX9 response */
     int touch_seen = 0, touch_x = 0, touch_y = 0, touch_st = 0;
     while (q_pop(&ev)) {
         if (ev == EV_OPEN_MENU)              do_open = 1;
+        else if (ev == EV_OPEN_PEEK)         do_open_peek = 1;
         else if (ev == EV_CLOSE_MENU)        do_close = 1;
         else if (ev & EV_TOUCH_FLAG) {
             touch_st = (int)((ev >> 24) & 3u);
@@ -3281,12 +4128,35 @@ static int gx9_ldr_step(void)
     /* Feed repeat from fresh hardware scans only, never from firmware repeat bits. */
     static u32 last_repeat_scan;
     u32 scan = g_ldr.scans;
-    int repeat_ok = g_ldr.open && g_ui.peek && !do_close && !do_open &&
+    int repeat_ok = g_ldr.open && g_ui.peek && !do_close && !do_open && !do_open_peek &&
         !btn_fn1 && !btn_disp && !btn_del && !btn_afae && !btn_set && !touch_seen && !lr && !rdial;
     if (!repeat_ok || ud || scan != last_repeat_scan) {
         last_repeat_scan = scan;
         int extra = gx9_strength_repeat(&g_strength_hold, now, g_ldr.raw_keys, ud, repeat_ok);
         ud += extra;
+    }
+    static u32 last_cal_scan;
+    int cal_repeat_ok = g_ldr.open && !g_ui.peek && g_ui.page == UI_PAGE_CAL && !g_ui.cal.zoom &&
+        !do_close && !do_open && !do_open_peek && !btn_fn1 && !btn_disp && !btn_del && !btn_afae && !btn_set &&
+        !touch_seen && !ud && !fdial && !rdial;
+    if (!cal_repeat_ok || lr || scan != last_cal_scan) {
+        last_cal_scan = scan;
+        u32 hk = g_ldr.raw_keys & (GX9_K_LEFT | GX9_K_RIGHT);
+        int hdir = (hk == GX9_K_LEFT) ? -1 : (hk == GX9_K_RIGHT) ? 1 : 0;
+        if (!cal_repeat_ok || !hdir || (g_ldr.raw_keys & (GX9_K_SHUTTER_HALF | GX9_K_SHUTTER_FULL | GX9_K_UP | GX9_K_DOWN))) {
+            g_cal_lr_hold.direction = 0;
+        } else if (lr) {
+            g_cal_lr_hold.direction = (hdir == lr) ? hdir : 0;
+            g_cal_lr_hold.since = g_cal_lr_hold.last = now;
+        } else if (g_cal_lr_hold.direction != hdir) {
+            g_cal_lr_hold.direction = 0;
+        } else {
+            u32 el = now - g_cal_lr_hold.since;
+            if (el >= 350u && now - g_cal_lr_hold.last >= (el < 950u ? 90u : 45u)) {
+                g_cal_lr_hold.last = now;
+                lr += (el >= 950u) ? (hdir * 3) : hdir;
+            }
+        }
     }
 
     if (do_close) {
@@ -3298,9 +4168,26 @@ static int gx9_ldr_step(void)
         g_ldr.open = 1u;
         g_ui.page = UI_PAGE_HOME;
         g_ui.peek = 0u;
+        g_peek_from_lv = 0u;
+        g_peek_ret_page = UI_PAGE_HOME;
+        g_ft_from_peek = 0u;
         gx9_vis_reapply_all();
         gx9_ui_refresh_state();
         gx9_play_open_animation();
+        return 1;
+    }
+
+    if (do_open_peek) {
+        g_ldr.open = 1u;
+        g_ui.page = UI_PAGE_HOME;
+        g_ui.peek = 1u;
+        g_peek_from_lv = 1u;
+        g_peek_ret_page = UI_PAGE_HOME;
+        g_ft_from_peek = 0u;
+        gx9_vis_reapply_all();
+        gx9_ui_refresh_state();
+        gx9_clear_fullscreen_both();
+        gx9_paint_dirty(DIRTY_PEEK_BAR);
         return 1;
     }
 
@@ -3312,27 +4199,32 @@ static int gx9_ldr_step(void)
         int dial = fdial + rdial;
         int adj = lr + dial;
 
-        /* === Unified Fullscreen Film Preview (entered via Fn1 on Home OR DISP on Fine-Tune/Adjust/HSL) === */
+        /* === Left Minimalist Semi-Transparent Vertical LUT Preview (DISP on Home/Shelf OR Long-DISP in Live View!) === */
         if (g_ui.peek) {
-            if (btn_fn1 || btn_disp || btn_del) {
+            if (btn_disp || btn_del) {
+                if (g_peek_from_lv) {
+                    gx9_close_menu_cleanly();
+                    return 1;
+                }
                 g_ui.peek = 0u;
+                g_ui.page = (g_peek_ret_page == UI_PAGE_SHELF) ? UI_PAGE_SHELF : UI_PAGE_HOME;
                 force_clear = 1;
                 dirty = DIRTY_FULL;
+            } else if (lr > 0) {
+                /* Right arrow enters Film Fine-Tune for the currently selected LUT! */
+                g_ui.peek = 0u;
+                g_ui.page = UI_PAGE_FINETUNE;
+                g_ft_from_peek = 1u;
+                force_clear = 1;
+                dirty = DIRTY_FULL;
+            } else if (lr < 0) {
+                gx9_step_category(+1);
+                if (dirty == DIRTY_NONE) dirty = DIRTY_PEEK_BAR;
             } else {
-                int step_f = lr + rdial, step_s = fdial - ud;
+                int step_f = ud + dial;
                 if (step_f) {
                     gx9_step_film(step_f);
-                    if (dirty == DIRTY_NONE) {
-                        dirty = DIRTY_PEEK_BAR;
-                    }
-                }
-                if (step_s) {
-                    int ns = clamp_i((int)g_cur_rec.strength + step_s * 5, 0, 100);
-                    if (ns != (int)g_cur_rec.strength) {
-                        g_cur_rec.strength = (u8)ns;
-                        gx9_mark_recipe_edited();
-                        if (dirty == DIRTY_NONE) dirty = DIRTY_PEEK_BAR;
-                    }
+                    if (dirty == DIRTY_NONE) dirty = DIRTY_PEEK_BAR;
                 }
                 if (btn_set) {
                     if (g_ldr.lut_enabled) { g_ldr.lut_enabled = 0u; gx9_sync_isp_state(); g_cfg_dirty = 1u; }
@@ -3345,73 +4237,66 @@ static int gx9_ldr_step(void)
                 }
             }
 
-        /* === Page 0: HOME (大主菜单 — 2D Focus Grid) === */
+        /* === Page 0: HOME (大主菜单 — DISP=预览, Fn1=胶卷架, 7 焦点 2D 网格!) === */
         } else if (g_ui.page == UI_PAGE_HOME) {
             if (btn_del) {
                 gx9_close_menu_cleanly();
                 return 1;
             }
-            if (btn_fn1) {
+            if (btn_disp) {
                 g_ui.peek = 1u;
+                g_peek_from_lv = 0u;
+                g_peek_ret_page = UI_PAGE_HOME;
                 force_clear = 1;
                 dirty = DIRTY_FULL;
-            } else if (btn_disp) {
-                g_ui.page = UI_PAGE_SHELF;
-                g_ui.shelf_focus_cat = 0u;
+            } else if (btn_fn1) {
+                gx9_enter_shelf();
                 dirty = DIRTY_FULL;
             } else if (btn_afae && g_ldr.lut_count > 0u) {
                 fav_toggle(g_ldr.active_slot);
                 dirty = DIRTY_FULL;
             } else {
-                /* Dial on Home: adjusts strength when on Strength, otherwise switches film live! */
+                /* Dial on Home: switches film live if enabled, or browses WITHOUT enabling when OFF! */
                 if (dial != 0) {
-                    if (g_ui.home_focus == HOME_FOCUS_STRENGTH) {
-                        g_cur_rec.strength = (u8)clamp_i((int)g_cur_rec.strength + dial * 5, 0, 100);
-                        gx9_mark_recipe_edited();
-                        dirty = DIRTY_HOME_STR;
-                    } else {
-                        gx9_step_film(dial);
-                        dirty = DIRTY_FULL;
-                    }
+                    gx9_step_film_home(dial);
+                    dirty = DIRTY_FULL;
                 }
-                /* 2D Directional Navigation ONLY (NEVER conflicts with Strength slider! Dial adjusts Strength!) */
+                /* 2D Directional Navigation across 7 Home items */
                 if (ud != 0) {
-                    if (g_ui.home_focus == HOME_FOCUS_FILM)           g_ui.home_focus = HOME_FOCUS_FINETUNE;
-                    else if (g_ui.home_focus == HOME_FOCUS_FINETUNE)  g_ui.home_focus = HOME_FOCUS_FILM;
-                    else if (g_ui.home_focus == HOME_FOCUS_STRENGTH)  g_ui.home_focus = (ud > 0) ? HOME_FOCUS_ADJUST : HOME_FOCUS_FILM;
-                    else                                              g_ui.home_focus = HOME_FOCUS_STRENGTH;
+                    switch (g_ui.home_focus) {
+                        case HOME_FOCUS_FILM:      g_ui.home_focus = HOME_FOCUS_FINETUNE; break;
+                        case HOME_FOCUS_FINETUNE:  g_ui.home_focus = HOME_FOCUS_FILM; break;
+                        case HOME_FOCUS_SHELF:     g_ui.home_focus = (ud > 0) ? HOME_FOCUS_INTERFACE : HOME_FOCUS_INTERFACE; break;
+                        case HOME_FOCUS_PERSONAL:  g_ui.home_focus = (ud > 0) ? HOME_FOCUS_TOOLS : HOME_FOCUS_TOOLS; break;
+                        case HOME_FOCUS_INTERFACE: g_ui.home_focus = HOME_FOCUS_SHELF; break;
+                        case HOME_FOCUS_ADJUST:    g_ui.home_focus = HOME_FOCUS_SHELF; break;
+                        case HOME_FOCUS_TOOLS:     g_ui.home_focus = HOME_FOCUS_PERSONAL; break;
+                    }
                     dirty = DIRTY_FULL;
                 }
                 if (lr != 0) {
-                    if (g_ui.home_focus == HOME_FOCUS_STRENGTH) {
-                        g_ui.home_focus = HOME_FOCUS_FILM;
-                        dirty = DIRTY_FULL;
-                    } else if (g_ui.home_focus == HOME_FOCUS_FILM) {
-                        g_ui.home_focus = HOME_FOCUS_STRENGTH;
-                        dirty = DIRTY_FULL;
-                    } else if (g_ui.home_focus == HOME_FOCUS_FINETUNE) {
-                        g_ui.home_focus = (lr > 0) ? HOME_FOCUS_INTERFACE : HOME_FOCUS_TOOLS;
-                        dirty = DIRTY_FULL;
-                    } else if (g_ui.home_focus == HOME_FOCUS_INTERFACE) {
-                        g_ui.home_focus = (lr > 0) ? HOME_FOCUS_ADJUST : HOME_FOCUS_FINETUNE;
-                        dirty = DIRTY_FULL;
-                    } else if (g_ui.home_focus == HOME_FOCUS_ADJUST) {
-                        g_ui.home_focus = (lr > 0) ? HOME_FOCUS_TOOLS : HOME_FOCUS_INTERFACE;
-                        dirty = DIRTY_FULL;
-                    } else if (g_ui.home_focus == HOME_FOCUS_TOOLS) {
-                        g_ui.home_focus = (lr > 0) ? HOME_FOCUS_FINETUNE : HOME_FOCUS_ADJUST;
-                        dirty = DIRTY_FULL;
+                    switch (g_ui.home_focus) {
+                        case HOME_FOCUS_FILM:      g_ui.home_focus = (lr > 0) ? HOME_FOCUS_SHELF     : HOME_FOCUS_PERSONAL; break;
+                        case HOME_FOCUS_SHELF:     g_ui.home_focus = (lr > 0) ? HOME_FOCUS_PERSONAL  : HOME_FOCUS_FILM; break;
+                        case HOME_FOCUS_PERSONAL:  g_ui.home_focus = (lr > 0) ? HOME_FOCUS_FILM      : HOME_FOCUS_SHELF; break;
+                        case HOME_FOCUS_FINETUNE:  g_ui.home_focus = (lr > 0) ? HOME_FOCUS_INTERFACE : HOME_FOCUS_TOOLS; break;
+                        case HOME_FOCUS_INTERFACE: g_ui.home_focus = (lr > 0) ? HOME_FOCUS_ADJUST    : HOME_FOCUS_FINETUNE; break;
+                        case HOME_FOCUS_ADJUST:    g_ui.home_focus = (lr > 0) ? HOME_FOCUS_TOOLS     : HOME_FOCUS_INTERFACE; break;
+                        case HOME_FOCUS_TOOLS:     g_ui.home_focus = (lr > 0) ? HOME_FOCUS_FINETUNE  : HOME_FOCUS_ADJUST; break;
                     }
+                    dirty = DIRTY_FULL;
                 }
                 if (btn_set) {
                     if (g_ui.home_focus == HOME_FOCUS_FILM) {
                         if (g_ldr.lut_enabled) { g_ldr.lut_enabled = 0u; gx9_sync_isp_state(); g_cfg_dirty = 1u; }
                         else gx9_apply_lut_slot(g_ldr.active_slot, (g_ldr.active_cat == CAT_FAV_ID || g_ldr.active_cat == CAT_MYLUT_ID) ? 1u : 0u);
                     } else if (g_ui.home_focus == HOME_FOCUS_FINETUNE) {
+                        g_ft_from_peek = 0u;
                         g_ui.page = UI_PAGE_FINETUNE;
-                    } else if (g_ui.home_focus == HOME_FOCUS_STRENGTH) {
-                        g_cur_rec.strength = (g_cur_rec.strength == 100u) ? 50u : 100u;
-                        gx9_mark_recipe_edited();
+                    } else if (g_ui.home_focus == HOME_FOCUS_SHELF) {
+                        gx9_enter_shelf();
+                    } else if (g_ui.home_focus == HOME_FOCUS_PERSONAL) {
+                        g_ui.page = UI_PAGE_PERSONAL;
                     } else if (g_ui.home_focus == HOME_FOCUS_INTERFACE) {
                         g_ui.page = UI_PAGE_INTERFACE;
                     } else if (g_ui.home_focus == HOME_FOCUS_ADJUST) {
@@ -3423,25 +4308,48 @@ static int gx9_ldr_step(void)
                 }
             }
 
-        /* === Page 1: 2-PANE SPLIT FILM SHELF (左侧含 ★ 收藏 / 我的 LUT <-> 右侧 4x3 胶卷网格!) === */
+        /* === Page 9: CUSTOM LUT RENAME KEYBOARD === */
+        } else if (g_ui.page == UI_PAGE_RENAME) {
+            if (btn_del || btn_set || btn_afae || adj || ud) {
+                rename_event(ud, adj, btn_set, btn_del, btn_afae, -1);
+                dirty = DIRTY_FULL;
+            }
+
+        /* === Page 1: NON-DESTRUCTIVE FILM SHELF (DISP=预览, Fn1 on 我的LUT=重命名, SET=应用) === */
         } else if (g_ui.page == UI_PAGE_SHELF) {
             if (g_ui.shelf_tile_count == 0u) g_ui.shelf_focus_cat = 1u;
-            if (g_ui.shelf_focus_cat) {
-                /* Focus is in Left Category Column: Up/Down or Dial switches category; Right/SET enters grid or scans .cube! */
-                if (btn_del || btn_disp) {
+            if (btn_disp) {
+                g_ui.peek = 1u;
+                g_peek_from_lv = 0u;
+                g_peek_ret_page = UI_PAGE_SHELF;
+                force_clear = 1;
+                dirty = DIRTY_FULL;
+            } else if (btn_fn1 && g_browse_cat == CAT_MYLUT_ID && g_ui.shelf_tile_count > 0u && g_browse_slot >= g_pack_lut_count) {
+                rename_open(g_browse_slot - g_pack_lut_count);
+                dirty = DIRTY_FULL;
+            } else if (g_ui.shelf_focus_cat) {
+                /* Left Category Column: browsing NEVER applies LUTs! */
+                if (btn_del) {
                     g_ui.shelf_focus_cat = 0u;
                     g_ui.page = UI_PAGE_HOME;
                     dirty = DIRTY_FULL;
                 } else if (lr > 0 || btn_set) {
-                    if (g_ldr.active_cat == CAT_MYLUT_ID && g_ldr.cube_count == 0u) {
-                        u32 n = gx9_scan_custom_cubes();
-                        if (n > 0u) {
-                            g_ldr.active_cat = CAT_MYLUT_ID;
-                            gx9_apply_lut_slot(g_pack_lut_count, 1u);
-                            g_ui.shelf_focus_cat = 0u;
-                            set_toast_bi("✓ 已导入自定义 LUT", "✓ Custom LUTs Loaded");
+                    if (g_browse_cat == CAT_MYLUT_ID && gx9_enabled_cube_count() == 0u) {
+                        if (g_ldr.cube_count > 0u) {
+                            g_ui.page = UI_PAGE_LUT_MGR;
                         } else {
-                            set_toast_bi("未发现 .CUB (LUTS\\1.CUB)", "No .CUB in LUTS\\1.CUB");
+                            u32 n = gx9_scan_custom_cubes();
+                            if (n > 0u) {
+                                g_browse_cat = CAT_MYLUT_ID;
+                                if (gx9_enabled_cube_count() > 0u) {
+                                    u32 s = gx9_enabled_cube_slot_at(0u);
+                                    if (s < g_ldr.lut_count) g_browse_slot = s;
+                                    g_ui.shelf_focus_cat = 0u;
+                                }
+                                set_toast_bi("✓ 已扫描自定义 LUT", "✓ Custom LUTs Scanned");
+                            } else {
+                                set_toast_bi("未发现 LUTS/*.cube", "No .cube in LUTS");
+                            }
                         }
                     } else if (g_ui.shelf_tile_count > 0u) {
                         g_ui.shelf_focus_cat = 0u;
@@ -3450,79 +4358,103 @@ static int gx9_ldr_step(void)
                     }
                     dirty = DIRTY_FULL;
                 } else if ((ud != 0 || dial != 0) && g_ldr.cat_count > 0u) {
-                    gx9_step_category(ud ? ud : dial);
+                    gx9_browse_step_category(ud ? ud : dial);
                     dirty = DIRTY_FULL;
                 }
             } else {
-                /* Focus is in Right 4x3 Film Grid: Left from col 0 moves focus smoothly into Left Category Column! */
-                if (btn_del || btn_disp || btn_set) {
+                /* Right 4x3 Film Grid: browsing moves cursor ONLY; ONLY pressing SET applies selected roll! */
+                if (btn_del) {
+                    g_ui.shelf_focus_cat = 0u;
+                    g_ui.page = UI_PAGE_HOME;
+                    dirty = DIRTY_FULL;
+                } else if (btn_set) {
+                    if (g_ui.shelf_tile_count > 0u && g_browse_slot < g_ldr.lut_count) {
+                        gx9_apply_lut_slot(g_browse_slot, (g_browse_cat == CAT_FAV_ID || g_browse_cat == CAT_MYLUT_ID) ? 1u : 0u);
+                        g_ldr.active_cat = g_browse_cat;
+                    }
                     g_ui.shelf_focus_cat = 0u;
                     g_ui.page = UI_PAGE_HOME;
                     dirty = DIRTY_FULL;
                 } else if (dial != 0 && g_ldr.cat_count > 0u) {
-                    gx9_step_category(dial);
+                    gx9_browse_step_category(dial);
                     dirty = DIRTY_FULL;
                 } else if (lr < 0 && ((g_ui.shelf_sel_in_page % SHELF_COLS) == 0u || g_ui.shelf_tile_count == 0u)) {
                     g_ui.shelf_focus_cat = 1u;
                     dirty = DIRTY_FULL;
                 } else if (ud != 0) {
-                    gx9_step_film(ud * (int)SHELF_COLS);
+                    gx9_browse_step_film(ud * (int)SHELF_COLS);
                     dirty = DIRTY_FULL;
                 } else if (lr != 0) {
-                    gx9_step_film(lr);
+                    gx9_browse_step_film(lr);
                     dirty = DIRTY_FULL;
                 }
             }
-            if (btn_afae && g_ldr.lut_count > 0u && g_ui.shelf_tile_count > 0u) {
-                fav_toggle(g_ldr.active_slot);
+            if (!btn_disp && btn_afae && g_ldr.lut_count > 0u && g_ui.shelf_tile_count > 0u) {
+                fav_toggle(g_browse_slot);
                 dirty = DIRTY_FULL;
             }
 
-        /* === Page 2: FILM FINE-TUNE (胶卷微调) === */
+        /* === Page 2: FILM FINE-TUNE (胶卷微调: 浓度/对比/饱和/颗粒/光晕/白平衡 + 保存/重置) === */
         } else if (g_ui.page == UI_PAGE_FINETUNE) {
             if (btn_disp) {
                 g_ui.peek ^= 1u; force_clear = 1; dirty = DIRTY_FULL;
             } else if (btn_del) {
-                if (g_ui.peek) { g_ui.peek = 0u; force_clear = 1; }
-                g_ui.page = UI_PAGE_HOME; dirty = DIRTY_FULL;
+                if (g_ft_from_peek) {
+                    g_ft_from_peek = 0u;
+                    g_ui.peek = 1u;
+                    force_clear = 1;
+                    dirty = DIRTY_FULL;
+                } else {
+                    if (g_ui.peek) { g_ui.peek = 0u; force_clear = 1; }
+                    g_ui.page = UI_PAGE_HOME; dirty = DIRTY_FULL;
+                }
             } else {
                 if (ud != 0) {
-                    int nr = ((int)g_ui.ft_row + ud) % 7; if (nr < 0) nr += 7;
+                    int nr = ((int)g_ui.ft_row + ud) % 8; if (nr < 0) nr += 8;
                     g_ui.ft_row = (u32)nr;
                     dirty = DIRTY_FT_EDIT;
                 }
                 if (adj != 0) {
                     if (g_ui.ft_row == 0u) {
-                        g_cur_rec.ft_contrast = (i8)clamp_i((int)g_cur_rec.ft_contrast + adj, -9, 9);
+                        g_cur_rec.strength = (u8)clamp_i((int)g_cur_rec.strength + adj * 5, 0, 100);
                         gx9_mark_recipe_edited();
                     } else if (g_ui.ft_row == 1u) {
-                        g_cur_rec.ft_saturation = (i8)clamp_i((int)g_cur_rec.ft_saturation + adj, -9, 9);
+                        g_cur_rec.ft_contrast = (i8)clamp_i((int)g_cur_rec.ft_contrast + adj, -9, 9);
                         gx9_mark_recipe_edited();
                     } else if (g_ui.ft_row == 2u) {
-                        g_cur_rec.warmth = (i8)clamp_i((int)g_cur_rec.warmth + adj, -9, 9);
+                        g_cur_rec.ft_saturation = (i8)clamp_i((int)g_cur_rec.ft_saturation + adj, -9, 9);
                         gx9_mark_recipe_edited();
                     } else if (g_ui.ft_row == 3u) {
-                        g_cur_rec.tint = (i8)clamp_i((int)g_cur_rec.tint + adj, -9, 9);
+                        int ng = ((int)g_cur_rec.grain_level + adj) % (int)GX9_GRAIN_COUNT;
+                        if (ng < 0) ng += (int)GX9_GRAIN_COUNT;
+                        g_cur_rec.grain_level = (u8)ng;
                         gx9_mark_recipe_edited();
                     } else if (g_ui.ft_row == 4u) {
+                        g_cur_rec.halation = (u8)clamp_i((int)g_cur_rec.halation + adj, 0, 9);
+                        gx9_mark_recipe_edited();
+                    } else if (g_ui.ft_row == 5u) {
                         g_cur_rec.film_wb_off ^= 1u;
                         gx9_mark_recipe_edited();
                     } else {
-                        g_ui.ft_row = (g_ui.ft_row == 5u) ? 6u : 5u;
+                        g_ui.ft_row = (g_ui.ft_row == 6u) ? 7u : 6u;
                     }
                     dirty = DIRTY_FT_EDIT;
                 }
                 if (btn_set) {
-                    if (g_ui.ft_row == 4u) {
-                        g_cur_rec.film_wb_off ^= 1u;
+                    if (g_ui.ft_row == 3u) {
+                        g_cur_rec.grain_level = (u8)((g_cur_rec.grain_level + 1u) % GX9_GRAIN_COUNT);
                         gx9_mark_recipe_edited();
                         dirty = DIRTY_FT_EDIT;
                     } else if (g_ui.ft_row == 5u) {
+                        g_cur_rec.film_wb_off ^= 1u;
+                        gx9_mark_recipe_edited();
+                        dirty = DIRTY_FT_EDIT;
+                    } else if (g_ui.ft_row == 6u) {
                         recipe_save_slot(g_ldr.active_slot);
                         if (gx9_save_cfg_path(CFG_PATH_SD) == 0) set_toast_bi("✓ 微调已保存", "✓ Saved");
                         else set_toast_bi("保存失败 (SD忙)", "Save Failed (SD Busy)");
                         dirty = DIRTY_FULL;
-                    } else if (g_ui.ft_row == 6u) {
+                    } else if (g_ui.ft_row == 7u) {
                         gx9_recipe_reset_finetune(&g_cur_rec);
                         gx9_mark_recipe_edited();
                         set_toast_bi("已重置微调", "Fine-Tune Reset");
@@ -3639,16 +4571,14 @@ static int gx9_ldr_step(void)
                 }
             }
 
-        /* === Page 5: DISPLAY SETTINGS (显示设置: 9项滚动 + MF对焦风格 黄斑/裂像!) === */
+        /* === Page 5: DISPLAY SETTINGS (显示设置: 6项无滚动) === */
         } else if (g_ui.page == UI_PAGE_INTERFACE) {
             if (btn_del) {
                 g_ui.page = UI_PAGE_HOME; dirty = DIRTY_FULL;
             } else {
                 if (ud != 0) {
-                    int nr = ((int)g_ui.iface_row + ud) % 9; if (nr < 0) nr += 9;
+                    int nr = ((int)g_ui.iface_row + ud) % 6; if (nr < 0) nr += 6;
                     g_ui.iface_row = (u32)nr;
-                    if (g_ui.iface_row < g_ui.iface_scroll) g_ui.iface_scroll = g_ui.iface_row;
-                    if (g_ui.iface_row >= g_ui.iface_scroll + 7u) g_ui.iface_scroll = g_ui.iface_row - 6u;
                     dirty = DIRTY_FULL;
                 }
                 if (adj != 0 || btn_set) {
@@ -3661,30 +4591,20 @@ static int gx9_ldr_step(void)
                             break;
                         }
                         case 1u: {
-                            int t = ((int)g_prefs.theme + step) % (int)UI_THEME_COUNT;
-                            if (t < 0) t += (int)UI_THEME_COUNT;
-                            g_prefs.theme = (u8)t;
-                            break;
-                        }
-                        case 2u: {
                             int s = ((int)g_prefs.ui_scale + step) % (int)UI_SCALE_COUNT;
                             if (s < 0) s += (int)UI_SCALE_COUNT;
                             g_prefs.ui_scale = (u8)s;
                             break;
                         }
-                        case 3u: {
+                        case 2u: {
                             int n = ((int)g_prefs.nav_mode + step) % (int)UI_NAV_COUNT;
                             if (n < 0) n += (int)UI_NAV_COUNT;
                             g_prefs.nav_mode = (u8)n;
                             break;
                         }
-                        case 4u: g_prefs.lv_badge_on   ^= 1u; break;
-                        case 5u: g_prefs.custom_hud_on ^= 1u; break;
-                        case 6u: g_prefs.anim_on       ^= 1u; break;
-                        case 7u: g_wm.enabled        ^= 1u; break;
-                        case 8u:
-                            if (btn_set || adj > 0) g_ui.page = UI_PAGE_WATERMARK;
-                            break;
+                        case 3u: g_prefs.lv_badge_on   ^= 1u; break;
+                        case 4u: g_prefs.custom_hud_on ^= 1u; break;
+                        case 5u: g_prefs.anim_on       ^= 1u; break;
                     }
                     g_cfg_dirty = 1u;
                     g_cfg_wait_ticks = 0u;
@@ -3692,10 +4612,37 @@ static int gx9_ldr_step(void)
                 }
             }
 
-        /* === Page 6: WATERMARK EDITOR (相机直出水印编辑: 含光圈 / 快门 / ISO 参数!) === */
+        /* === Page 11: PERSONALIZATION (个性化: 主题颜色 / 直出水印 / 水印编辑) === */
+        } else if (g_ui.page == UI_PAGE_PERSONAL) {
+            if (btn_del) {
+                g_ui.page = UI_PAGE_HOME; dirty = DIRTY_FULL;
+            } else {
+                if (ud != 0) {
+                    int nr = ((int)g_ui.personal_row + ud) % 3; if (nr < 0) nr += 3;
+                    g_ui.personal_row = (u32)nr;
+                    dirty = DIRTY_FULL;
+                }
+                if (adj != 0 || btn_set) {
+                    int step = (adj != 0) ? adj : 1;
+                    if (g_ui.personal_row == 0u) {
+                        int t = ((int)g_prefs.theme + step) % (int)UI_THEME_COUNT;
+                        if (t < 0) t += (int)UI_THEME_COUNT;
+                        g_prefs.theme = (u8)t;
+                    } else if (g_ui.personal_row == 1u) {
+                        g_wm.enabled ^= 1u;
+                    } else if (btn_set || adj > 0) {
+                        g_ui.page = UI_PAGE_WATERMARK;
+                    }
+                    g_cfg_dirty = 1u;
+                    g_cfg_wait_ticks = 0u;
+                    dirty = DIRTY_FULL;
+                }
+            }
+
+        /* === Page 6: WATERMARK EDITOR (相机直出水印编辑: 返回个性化页面!) === */
         } else if (g_ui.page == UI_PAGE_WATERMARK) {
             if (btn_del) {
-                g_ui.page = UI_PAGE_INTERFACE; dirty = DIRTY_FULL;
+                g_ui.page = UI_PAGE_PERSONAL; dirty = DIRTY_FULL;
             } else {
                 if (ud != 0) {
                     int nr = ((int)g_ui.wm_row + ud) % 8; if (nr < 0) nr += 8;
@@ -3717,7 +4664,7 @@ static int gx9_ldr_step(void)
                         } else if (g_ui.wm_row == 2u) {
                             int v = ((int)g_wm.pos + step) % (int)WM_POS_COUNT;
                             if (v < 0) v += (int)WM_POS_COUNT;
-                            g_wm.pos = (u8)v;
+                            if(g_wm.style==WM_STYLE_HASSY_WHITE)g_ui.logo^=1;else g_wm.pos = (u8)v;
                         } else if (g_ui.wm_row == 3u) {
                             int v = ((int)g_wm.content + step) % (int)WM_CONTENT_COUNT;
                             if (v < 0) v += (int)WM_CONTENT_COUNT;
@@ -3746,7 +4693,66 @@ static int gx9_ldr_step(void)
                 }
             }
 
-        /* === Page 7: TOOLS (实用工具箱: 5项精简，已彻底移除水平仪!) === */
+        /* === Page 8: LCD CAL === */
+        } else if (g_ui.page == UI_PAGE_CAL) {
+            gx9_cal_t *c=&g_ui.cal;
+            if(btn_fn1){
+                if(!lcd_control(c,1))set_toast_bi("LCD 未开启","LCD unavailable");
+                dirty=DIRTY_FULL;
+            }
+            else if(btn_del) { if(c->zoom)c->zoom=0;else g_ui.page=UI_PAGE_TOOLS; }
+            else if(btn_set)c->original^=1;
+            else if(btn_disp)c->zoom^=1;
+            else if(btn_afae)cal_reset(c);
+            else if(c->zoom && lr)c->patch=(u8)cal_limit((int)c->patch+lr,0,23);
+            else if(ud){
+                c->row=(u8)cal_limit((int)c->row+ud,0,CAL_ITEM_COUNT-1);
+                if(c->row<c->scroll)c->scroll=c->row;
+                else if(c->row>=c->scroll+6u)c->scroll=c->row-5u;
+            }
+            else if(adj){
+                c->original=0;
+                c->v[c->row]=(signed char)cal_limit((int)c->v[c->row]+adj,-CAL_LIM,CAL_LIM);
+            }
+            if(!btn_fn1 && (btn_set||btn_afae||adj) && !lcd_control(c,0))
+                set_toast_bi("LCD 未开启","LCD unavailable");
+            if(btn_del||btn_set||btn_disp||btn_afae||ud||adj)dirty=DIRTY_FULL;
+
+        /* === Page 10: SD CARD LUT MANAGER (LUT 管理: 启用筛选 + 一键 33->17/9位 转换!) === */
+        } else if (g_ui.page == UI_PAGE_LUT_MGR) {
+            if (btn_del) {
+                g_ui.page = UI_PAGE_TOOLS; dirty = DIRTY_FULL;
+            } else if (btn_disp) {
+                lmgr_convert_all();
+                dirty = DIRTY_FULL;
+            } else if (btn_fn1) {
+                u32 n = gx9_scan_custom_cubes();
+                if (n > 0u) set_toast_bi("✓ 扫描完成", "✓ Scan Done");
+                else set_toast_bi("未发现 LUTS/*.cube", "No .cube in LUTS");
+                dirty = DIRTY_FULL;
+            } else if (btn_afae) {
+                lmgr_toggle_all();
+                dirty = DIRTY_FULL;
+            } else if (lr != 0) {
+                g_lmgr_target_n = (g_lmgr_target_n == 9u) ? 17u : 9u;
+                dirty = DIRTY_FULL;
+            } else if (g_ldr.cube_count > 0u) {
+                int step_r = ud + dial;
+                if (step_r != 0) {
+                    int nr = ((int)g_ui.lmgr_row + step_r) % (int)g_ldr.cube_count;
+                    if (nr < 0) nr += (int)g_ldr.cube_count;
+                    g_ui.lmgr_row = (u32)nr;
+                    if (g_ui.lmgr_row < g_ui.lmgr_scroll) g_ui.lmgr_scroll = g_ui.lmgr_row;
+                    if (g_ui.lmgr_row >= g_ui.lmgr_scroll + 7u) g_ui.lmgr_scroll = g_ui.lmgr_row - 6u;
+                    dirty = DIRTY_FULL;
+                }
+                if (btn_set) {
+                    lmgr_toggle_idx(g_ui.lmgr_row);
+                    dirty = DIRTY_FULL;
+                }
+            }
+
+        /* === Page 7: TOOLS (实用工具箱: 5项，胶片颗粒已移至胶卷微调，我的LUT改为LUT管理!) === */
         } else if (g_ui.page == UI_PAGE_TOOLS) {
             if (btn_del) {
                 g_ui.page = UI_PAGE_HOME; dirty = DIRTY_FULL;
@@ -3758,16 +4764,11 @@ static int gx9_ldr_step(void)
                 }
                 if (adj != 0) {
                     if (g_ui.tools_row == 1u) {
-                        int ng = ((int)g_cur_rec.grain_level + adj) % (int)GX9_GRAIN_COUNT;
-                        if (ng < 0) ng += (int)GX9_GRAIN_COUNT;
-                        g_cur_rec.grain_level = (u8)ng;
-                        gx9_mark_recipe_edited();
-                    } else if (g_ui.tools_row == 2u) {
                         int na = ((int)g_ldr.assist_mode + adj) % (int)ASSIST_COUNT;
                         if (na < 0) na += (int)ASSIST_COUNT;
                         g_ldr.assist_mode = (u32)na;
                         gx9_build_graded_lut();
-                    } else if (g_ui.tools_row == 3u) {
+                    } else if (g_ui.tools_row == 2u) {
                         int no = ((int)g_ui.tools_bak_op + adj) % 3;
                         if (no < 0) no += 3;
                         g_ui.tools_bak_op = (u32)no;
@@ -3775,24 +4776,14 @@ static int gx9_ldr_step(void)
                     dirty = DIRTY_FULL;
                 }
                 if (btn_set) {
-                    if (g_ui.tools_row == 0u) {
-                        u32 n = gx9_scan_custom_cubes();
-                        if (n > 0u) {
-                            g_ldr.active_cat = CAT_MYLUT_ID;
-                            gx9_apply_lut_slot(g_pack_lut_count, 1u);
-                            set_toast_bi("✓ 已导入自定义 LUT", "✓ Custom LUTs Loaded");
-                            g_ui.page = UI_PAGE_SHELF;
-                            g_ui.shelf_focus_cat = 0u;
-                        } else {
-                            set_toast_bi("未发现 .CUB (LUTS\\1.CUB)", "No .CUB in LUTS\\1.CUB");
-                        }
+                    if (g_ui.tools_row == 4u) {
+                        g_ui.page = UI_PAGE_CAL;
+                    } else if (g_ui.tools_row == 0u) {
+                        g_ui.page = UI_PAGE_LUT_MGR;
                     } else if (g_ui.tools_row == 1u) {
-                        g_cur_rec.grain_level = (u8)((g_cur_rec.grain_level + 1u) % GX9_GRAIN_COUNT);
-                        gx9_mark_recipe_edited();
-                    } else if (g_ui.tools_row == 2u) {
                         g_ldr.assist_mode = (g_ldr.assist_mode + 1u) % ASSIST_COUNT;
                         gx9_build_graded_lut();
-                    } else if (g_ui.tools_row == 3u) {
+                    } else if (g_ui.tools_row == 2u) {
                         if (g_ui.tools_bak_op == 0u) {
                             if (gx9_save_cfg_path(CFG_BAK_PATH_SD) == 0) set_toast_bi("✓ 已备份至 GX9CFG.BAK", "✓ Backed up GX9CFG.BAK");
                             else set_toast_bi("备份失败 (SD忙)", "Backup Failed (SD Busy)");
@@ -3809,7 +4800,7 @@ static int gx9_ldr_step(void)
                             g_cfg_dirty = 1u;
                             set_toast_bi("✓ 已恢复出厂默认", "✓ Factory Reset Done");
                         }
-                    } else if (g_ui.tools_row == 4u) {
+                    } else if (g_ui.tools_row == 3u) {
                         /* Clean session disable until next cold boot! */
                         g_ldr.open = 0u;
                         g_ui.peek  = 0u;
@@ -3890,12 +4881,12 @@ static int gx9_ldr_step(void)
         gx9_poll_live_accel();
     }
 
-    /* 4. ~12 Hz Custom 3:2 Minimalist Hasselblad Live View HUD Refresh (Real Histogram + Battery + EXIF!) */
+    /* 4. ~12 Hz Custom 3:2 Minimalist Hasselblad Live View HUD Refresh (Battery + EXIF!) */
     static u32 s_hud_div;
     if (!g_ldr.open && g_prefs.custom_hud_on && !g_ui_draw_lock && !g_ui_animating && ++s_hud_div >= 4u) {
         s_hud_div = 0u;
         gx9_hud_refresh_state();
-        /* If camera OpenVG hasn't flipped for >120ms (scene static), paint active front so live histogram stays fluid!
+        /* If camera OpenVG hasn't flipped for >120ms (scene static), paint active front so live readings stay current!
          * NEVER paint over Q.MENU or native modal popups! */
         if ((now - g_last_hud_swap_tick) >= 120u) {
             u32 front = (*(const volatile u32 *)GX9_VOU_DISP_GEOM) & ~0xf0000000u;
@@ -3905,44 +4896,6 @@ static int gx9_ldr_step(void)
                 gx9_paint_custom_hud_target_locked(front);
                 g_ui_draw_lock = 0u;
             }
-        }
-    }
-
-    /* 4c. Tiny one-shot Live Histogram diagnostic log (A:\GX9HIST.LOG, written ONLY if absent, 0 extra BSS!) */
-    if (!s_hist_log_done && g_prefs.custom_hud_on && g_hud_st.bat_pct != 0u &&
-        gx9_st_plain_liveview() && gx9_nova_fs_ok() && !gx9_st_card_protected()) {
-        s_hist_log_done = 1u;
-        void *chk = fw_fopen(HIST_LOG_SD, "r");
-        if (chk) {
-            fw_fclose(chk);
-        } else {
-            const gx9_hist_diag_t *hd = gx9_hud_get_hist_diag();
-            lock_scratch();
-            char *buf = (char *)&g_band_buf[0][0];
-            char *p = buf, *end = buf + 2048;
-            p = diag_puts(p, end, "GX9 HIST DIAG\nhist_valid="); p = hex8(p, g_hud_st.hist_valid);
-            p = diag_puts(p, end, " raw_y="); p = hex32(p, hd->raw_y);
-            p = diag_puts(p, end, " win_va="); p = hex32(p, hd->win_va);
-            p = diag_puts(p, end, " alias="); p = hex8(p, (u8)hd->win_alias);
-            p = diag_puts(p, end, "\nsb="); p = hex16(p, hd->sb);
-            p = diag_puts(p, end, " pw="); p = hex16(p, hd->pw);
-            p = diag_puts(p, end, " ph="); p = hex16(p, hd->ph);
-            p = diag_puts(p, end, " cands="); p = hex8(p, hd->cand_count); *p++ = '\n';
-            for (u32 i = 0u; i < hd->cand_count && i < 4u && p + 96 < end; i++) {
-                const gx9_hist_cand_diag_t *cd = &hd->cands[i];
-                p = diag_puts(p, end, "  c"); *p++ = (char)('0' + i);
-                p = diag_puts(p, end, " va="); p = hex32(p, cd->va);
-                p = diag_puts(p, end, " rd="); p = hex8(p, cd->readable);
-                p = diag_puts(p, end, " ok="); p = hex8(p, cd->ok);
-                p = diag_puts(p, end, " mad="); p = hex8(p, cd->mad);
-                p = diag_puts(p, end, " mn="); p = hex8(p, cd->min);
-                p = diag_puts(p, end, " avg="); p = hex8(p, cd->mean);
-                p = diag_puts(p, end, " mx="); p = hex8(p, cd->max);
-                p = diag_puts(p, end, " f4="); p = hex32(p, cd->first4); *p++ = '\n';
-            }
-            void *fp = fw_fopen(HIST_LOG_SD, "w");
-            if (fp) { g_ldr.heartbeat = 0u; fw_fwrite(buf, (u32)(p - buf), fp); fw_fclose(fp); }
-            unlock_scratch();
         }
     }
 
@@ -4323,8 +5276,6 @@ static void gx9_diff_poll(void)
         p = diag_puts(p, end, " f71d="); p = hex8(p, *(const volatile u8 *)(GX9_ST_S_BASE + 0x71du));
         p = diag_puts(p, end, " f851="); p = hex8(p, *(const volatile u8 *)(GX9_ST_S_BASE + 0x851u));
     }
-    p = diag_puts(p, end, " hv="); p = hex8(p, g_hud_st.hist_valid);
-    p = diag_puts(p, end, " hd="); p = hex32(p, g_hud_pic1_desc);
     *p++ = ':';
 
     char *mark = p;
@@ -4430,9 +5381,6 @@ static void gx9_probe_diag_readonly(void)
     if (va_readable(GX9_ST_S_BASE + 0xa1du)) {
         p = diag_puts(p, end, " fa1d="); p = hex8(p, *(const volatile u8 *)(GX9_ST_S_BASE + 0xa1du));
     }
-    p = diag_puts(p, end, " histv="); p = hex8(p, g_hud_st.hist_valid);
-    p = diag_puts(p, end, " histy="); p = hex32(p, g_hud_pic1_addr);
-    p = diag_puts(p, end, " histd="); p = hex32(p, g_hud_pic1_desc);
     *p++ = '\n';
 
     p = diag_puts(p, end, "=== S6: BAT_BLK 05ec6920..05ec6a00 ===\n");
