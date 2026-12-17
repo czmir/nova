@@ -1,6 +1,6 @@
 <p align="center">
 
-## NOVA GX9 v15.1 测试版
+## NOVA GX9 v15.1
 
 **v15.1 仅提供升级包。首次安装所需的替换固件 `GX9__V15.bin` 请到 [v9.0 的 Assets](https://github.com/xwx-maker/nova/releases/tag/nova-gx9-v9.0#release-assets) 下载。** [v15.1 升级包与更新说明](https://github.com/xwx-maker/nova/releases/tag/nova-gx9-v15.1)
 
