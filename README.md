@@ -1,4 +1,9 @@
 <p align="center">
+
+## NOVA GX9 v15.1 测试版
+
+**v15.1 仅提供升级包。首次安装所需的替换固件 `GX9__V15.bin` 请到 [v9.0 的 Assets](https://github.com/xwx-maker/nova/releases/tag/nova-gx9-v9.0#release-assets) 下载。** [v15.1 升级包与更新说明](https://github.com/xwx-maker/nova/releases/tag/nova-gx9-v15.1)
+
   <img alt="NOVA GX9 v15.0 — 实时 3D LUT、半透明胶卷预览、胶片光晕、LUT 管理与一键降维转换、屏显校色与 3:2 极简 HUD" src="docs/gx9-studio/images/v15_overview_collage.png" width="900">
 </p>
 
