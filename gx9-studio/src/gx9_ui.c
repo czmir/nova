@@ -1703,11 +1703,13 @@ static void render_page_shelf(cv_t *cv, const gx9_ui_state_t *st)
     int is_empty_fav   = (st->active_cat == 0xffu && st->shelf_tile_count == 0u);
     int is_empty_mylut = (st->active_cat == 0xfeu && st->shelf_tile_count == 0u);
     if (st->active_cat==0xfeu) {
-        draw_text_clip(cv,1,26,321,188,is_empty_mylut?"LUTS / .cube":st->film_name,C_TXT);
+        draw_text_clip(cv,0u,dx+12,dy+6,dw-24,is_empty_mylut?"LUTS / .cube":st->film_name,C_TXT);
         if (!is_empty_mylut) {
-            fill_rrect(cv,25,365,194,54,10,C_CARD_HI);
-            stroke_rrect(cv,25,365,194,54,10,1,C_BORDER_HI);
-            draw_text_center(cv,1,122,379,180,L(st,"Fn1  重命名","Fn1  Rename"),cv->accent);
+            const char *note = gx9_ui_film_desc(st->cat_name_en, st->film_name, 1, ui_is_en(st));
+            draw_text_wrap(cv,0u,dx+12,dy+32,dw-24,24,2,note,C_TXT_SUB);
+            fill_rrect(cv,25,392,194,38,10,C_CARD_HI);
+            stroke_rrect(cv,25,392,194,38,10,1,C_BORDER_HI);
+            draw_text_center(cv,0u,122,399,180,L(st,"Fn1  重命名","Fn1  Rename"),cv->accent);
         } else {
             draw_text_wrap(cv,0u,dx+12,dy+42,dw-24,22,3,
                            L(st,"按 SET 进入 LUT 管理启用或扫描。","Press SET for LUT Manager."),
@@ -2974,7 +2976,7 @@ int gx9_ui_hit_test(const gx9_ui_state_t *st, int tx, int ty, gx9_ui_hit_t *out)
         return 0;
     }
 
-    if (st->page == UI_PAGE_SHELF && st->active_cat == 0xfeu && st->shelf_tile_count > 0u && in_rect(tx, ty, 25, 365, 194, 54)) {
+    if (st->page == UI_PAGE_SHELF && st->active_cat == 0xfeu && st->shelf_tile_count > 0u && in_rect(tx, ty, 25, 392, 194, 38)) {
         out->kind = UI_HIT_ROW; out->param = 99u; return 1;
     }
     if (st->page == UI_PAGE_SHELF) {
