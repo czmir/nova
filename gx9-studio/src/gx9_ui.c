@@ -281,8 +281,66 @@ const char *gx9_ui_cat_cn(const char *raw_cat)
     return gx9_ui_cat_name(raw_cat, 0);
 }
 
+
+/* GX9 custom look notes. Keep the English and stock fallbacks unchanged. */
+static const char *custom_note(const char *name)
+{
+    static const struct { const char *name; const char *text; } notes[] = {
+        {"CrispWarm", "明朗暖调，适合阳光下的街拍。"},
+        {"CrispWinter", "冷调高反差，适合阴天与建筑。"},
+        {"Fuji 160C", "自然肤色与柔和高光，适合人像。"},
+        {"Fuji Sensia 100", "通透反转片色彩，适合晴日风光。"},
+        {"Fuji Superia 100", "鲜明青绿与暖调，适合日常纪实。"},
+        {"JP Beach 01", "明朗蓝调，适合晴日与水面。"},
+        {"JP Bustle 01", "浓郁街头色彩，适合日间扫街。"},
+        {"JP Hideaway 01", "沉稳复古色调，适合阴影下的人像。"},
+        {"JP Lush Seaside 01", "青蓝与浓绿，适合晴日风光。"},
+        {"JP Morning 01", "淡雅暖光，适合日常人像。"},
+        {"Kodak Elite Chrome 400", "浓郁反转片色彩，适合街头灯光。"},
+        {"Kodak Elite Color 200", "暖调负片，适合日常生活纪实。"},
+        {"Kodak_Gold200", "金黄暖调，适合阳光下的旅行。"},
+        {"LateSunset", "橙红高光，适合暖阳与人像。"},
+        {"Leica_BW_NAT", "自然黑白层次，适合人像纪实。"},
+        {"Leica_Classic", "经典沉稳色彩，适合街头建筑。"},
+        {"Leica_Monochrom", "硬朗黑白反差，适合强光与阴影。"},
+        {"Leica_NAT", "自然低饱和，适合日常人像。"},
+        {"Leica_Standard", "平衡色彩与反差，适合旅行街拍。"},
+        {"Lomo X-Pro Slide 200", "高反差色彩，适合创意街拍。"},
+        {"millennium_echo_warm", "复古暖调，适合夜间灯光人像。"},
+        {"Moonlight", "冷蓝暗部，适合夜景与灯光。"},
+        {"Ricoh_Color_Film", "生活胶片色彩，适合日常扫街。"},
+        {"Ricoh_Kodak_Chrome", "浓郁暖色，适合晴日建筑。"},
+        {"Ricoh_Natural_Negative", "柔和负片色调，适合生活人像。"},
+        {"Ricoh_Royal_Supra", "鲜明饱和色彩，适合花与风光。"},
+        {"Ricoh_Xpro_Teal", "青绿阴影，适合街头夜景。"},
+        {"Smokey", "低反差灰调，适合阴天人像。"},
+        {"TealMagentaGold", "青色与金色对比，适合霓虹灯光。"},
+        {"TXD Eternal", "柔和电影影调，适合日常纪实。"},
+
+    };
+    if (!name || !*name) return 0;
+    for (unsigned i = 0; i < sizeof(notes)/sizeof(notes[0]); ++i) {
+        const char *a = name, *b = notes[i].name;
+        while (*a && *b) {
+            char x = *a, y = *b;
+            if (x >= 'A' && x <= 'Z') x += 32;
+            if (y >= 'A' && y <= 'Z') y += 32;
+            if (x != y) break;
+            ++a;
+            ++b;
+        }
+        while (*a == ' ') ++a;
+        if (!*a && !*b) return notes[i].text;
+    }
+    return 0;
+}
+
 const char *gx9_ui_film_desc(const char *cat_name, const char *film_name, int is_custom_cube, int is_en)
 {
+    if (is_custom_cube && !is_en) {
+        const char *note = custom_note(film_name);
+        if (note) return note;
+    }
     if (is_en) {
         if (is_custom_cube)
             return "Custom .cube 3D LUT from SD card. Supports strength mix & grading.";
